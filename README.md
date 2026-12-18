@@ -1,0 +1,160 @@
+# Environment Studio — 로컬 실행 & AWS 배포 가이드
+
+말로 운영 환경을 만드는 데모(3화면: 설계·사용자·관리자)를 **내 AWS(S3 + Lambda)**에 올리는 방법.
+
+구조:
+```
+브라우저(React, S3에 정적 호스팅)
+     │  fetch  /api/claude
+     ▼
+API Gateway → Lambda (여기에만 API 키)
+     │
+     ▼
+Anthropic API
+```
+> **핵심 원칙:** API 키는 브라우저에 절대 넣지 않는다. Lambda(서버)에만 둔다.
+> 프론트엔드에 키를 박으면 누구나 개발자도구로 볼 수 있어 도용당한다(= 내 돈으로 남이 API 사용).
+
+---
+
+## 0. 준비물
+- Node.js 20 이상
+- Anthropic API 키 — https://console.anthropic.com → API Keys 에서 발급 (신규 계정 $5 크레딧)
+- AWS 계정
+
+---
+
+## 1. 로컬에서 먼저 돌려보기
+
+터미널 2개가 필요하다.
+
+**터미널 A — 백엔드 프록시(키 보관):**
+```bash
+cd deploy
+ANTHROPIC_API_KEY=sk-ant-본인키 node proxy-server.js
+# ✅ 로컬 프록시 실행 중: http://localhost:8787
+```
+
+**터미널 B — 프론트엔드:**
+```bash
+cd deploy
+npm install
+npm run dev
+# http://localhost:5173 접속
+```
+
+`vite.config.js`가 `/api` 요청을 자동으로 8787(프록시)로 넘긴다. "만들기"·"AI 추천"이 실제로 동작하면 성공.
+
+> 모델은 기본 `claude-haiku-4-5-20251001`(저렴). 품질을 원하면 프록시 실행 시
+> `ANTHROPIC_MODEL=claude-sonnet-4-5 ANTHROPIC_API_KEY=... node proxy-server.js`
+> **주의:** 실제 유효한 모델명은 console.anthropic.com 문서에서 확인할 것(모델명은 수시로 바뀜).
+
+---
+
+## 2. AWS 배포
+
+### 2-1. Lambda 함수 만들기 (백엔드)
+1. AWS 콘솔 → **Lambda** → 함수 생성 → 새로 작성
+   - 이름: `environment-studio-api`
+   - 런타임: **Node.js 20.x** (또는 그 이상)
+   - 아키텍처: **arm64** (x86보다 20% 저렴)
+2. 코드: `lambda/index.mjs` 내용을 붙여넣기 (핸들러 이름 `index.handler` 유지)
+3. **구성 → 환경 변수**에 추가:
+   - `ANTHROPIC_API_KEY` = 본인 키   ← **여기에만 키** 	
+   - `ANTHROPIC_MODEL` = `claude-haiku-4-5-20251001` (선택)
+   - `ALLOW_ORIGIN` = 일단 `*`, 배포 끝나면 S3/CloudFront 주소로 좁히기(아래 2-5)
+4. **구성 → 일반 구성**: 제한 시간(Timeout)을 **30초**로 (기본 3초는 짧음)
+5. ⚠️ **VPC는 설정하지 말 것.** VPC에 넣으면 인터넷을 쓰려고 NAT Gateway(월 $32~)가 필요해진다. VPC 밖 Lambda는 기본으로 인터넷이 되고 무료.
+
+### 2-2. 함수 URL 또는 API Gateway 연결
+가장 간단한 방법 = **Lambda 함수 URL**:
+1. Lambda → 구성 → **함수 URL** → 생성
+   - 인증 유형: **NONE** (공개 데모용. 민감하면 뒤에서 오리진 제한)
+   - **CORS 구성**: 허용 오리진에 배포할 S3/CloudFront 주소 (처음엔 `*`)
+2. 생성된 URL(`https://xxxx.lambda-url.ap-northeast-2.on.aws/`)을 복사 → 다음 단계에서 사용.
+
+> API Gateway를 써도 되지만, 이 데모엔 함수 URL이 더 간단하고 무료 한도도 넉넉하다.
+
+### 2-3. 프론트엔드 빌드
+`deploy/.env.production` 파일을 만든다:
+```
+VITE_API_BASE=https://xxxx.lambda-url.ap-northeast-2.on.aws
+```
+(끝에 `/` 없이. 프론트가 `${VITE_API_BASE}/api/claude`로 부른다.)
+
+> 함수 URL은 경로가 없으므로, `lambda/index.mjs`는 경로와 무관하게 동작하도록 되어 있다.
+> 만약 API Gateway로 `/api/claude` 경로를 만들었다면 `VITE_API_BASE`를 그 스테이지 URL로.
+
+빌드:
+```bash
+npm run build
+# dist/ 폴더가 생성됨 → 이걸 S3에 올린다
+```
+
+### 2-4. S3 정적 호스팅 (프론트)
+1. S3 → 버킷 생성 (이름 예: `environment-studio-web`), 리전은 서울(ap-northeast-2)
+2. **속성 → 정적 웹 사이트 호스팅 → 활성화**, 인덱스 문서 `index.html`
+3. **권한 → 퍼블릭 액세스 차단 해제** + 버킷 정책으로 읽기 공개:
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Sid": "PublicRead",
+       "Effect": "Allow",
+       "Principal": "*",
+       "Action": "s3:GetObject",
+       "Resource": "arn:aws:s3:::environment-studio-web/*"
+     }]
+   }
+   ```
+4. `dist/` 안의 **모든 파일**을 버킷에 업로드
+5. 정적 웹 사이트 호스팅 화면의 **엔드포인트 URL**로 접속 → 데모가 뜬다
+
+> (선택) CloudFront를 앞에 두면 https + 빠른 캐싱. 처음엔 생략 가능.
+
+### 2-5. 마무리 — 오리진 좁히기
+데모가 뜨면, 보안을 위해 CORS 오리진을 `*` → 실제 S3 주소로 바꾼다:
+- Lambda 환경변수 `ALLOW_ORIGIN` = `http://environment-studio-web.s3-website.ap-northeast-2.amazonaws.com`
+- 함수 URL의 CORS 허용 오리진도 동일하게
+
+---
+
+## 3. 비용 — 걱정 안 해도 되는 수준 + 꼭 할 것
+
+**AWS 인프라:** 이 데모 사용량이면 사실상 **무료**.
+- Lambda: 월 100만 요청 + 40만 GB-초 **영구 무료**. 시연·실험은 이 근처도 안 감.
+- S3: 5GB 무료(프론트는 수 MB).
+- **NAT Gateway를 안 만들면**(2-1의 5번) 숨은 비용 없음.
+
+**진짜 비용 = Anthropic API.** 시연/개발 수준이면 월 몇 천 원~2만 원, 신규 $5 크레딧으로 한동안 커버.
+- 절약: 모델을 **Haiku**로(기본값이 이미 Haiku). Sonnet은 품질↑ 비용↑.
+- 절약: "반영"은 전체 DSL을 재생성하므로 토큰이 큼. 자주 안 누르면 됨.
+
+**⚠️ 배포 첫날 반드시:**
+- AWS **Billing → 예산(Budgets)**에서 청구 알림(billing alarm)을 건다 (예: 월 $5 넘으면 메일).
+  12개월 무료 항목이 조용히 유료 전환되거나, 예상 못 한 요금을 조기에 잡는다.
+- Anthropic 콘솔에서도 **사용량 한도(usage limit)**를 걸어둔다.
+
+---
+
+## 4. 파일 구조
+```
+deploy/
+├── index.html            프론트 진입점
+├── package.json          의존성(React + Vite만)
+├── vite.config.js        로컬 /api 프록시 설정
+├── proxy-server.js       로컬 개발용 백엔드(키 보관)
+├── src/
+│   ├── main.jsx          React 마운트
+│   └── dsl_studio.jsx    데모 본체 (callClaude가 /api/claude를 부름)
+├── lambda/
+│   └── index.mjs         배포용 Lambda 함수(키는 환경변수)
+├── .env.example          환경변수 예시
+└── .gitignore            .env·dist 등 제외(키 커밋 방지)
+```
+
+## 5. 자주 막히는 곳
+- **CORS 에러**: Lambda 함수 URL의 CORS 허용 오리진과 `ALLOW_ORIGIN` 환경변수가 S3 주소와 일치하는지 확인. 처음엔 둘 다 `*`로 두고 되는지 본 뒤 좁힌다.
+- **500 "API 키 없음"**: Lambda 환경변수 `ANTHROPIC_API_KEY` 오타 확인.
+- **모델 오류(404 모델)**: `ANTHROPIC_MODEL`이 현재 유효한 이름인지 console.anthropic.com에서 확인.
+- **"만들기" 눌러도 무응답**: 브라우저 콘솔(F12) → Network에서 `/api/claude` 응답 코드 확인.
