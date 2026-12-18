@@ -1,4 +1,11 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
+import {
+  RAW_TYPES, humanizeField, fieldLabel, prettyLabel, prettyState, prettyValue, prettyName,
+  entityLabel, workflowLabel, envToText, normalizeEnv, applyPricing, repriceEnv,
+  computeQuote, formatWon, breakdownText, priceSpecSummary, ruleNoteLines,
+  configLabel, configValueHint, bookingInputLines,
+  encodeState, decodeState, sameValue, objectParticle,
+} from "./env_engine.js";
 
 const C = {
   bg:"#F4F5F2", panel:"#FFFFFF", ink:"#1A1B18", muted:"#6E6F68", faint:"#9B9C94",
@@ -77,9 +84,14 @@ occupancy 두 축 (중요):
 
 규칙:
 - 자원의 구체적 대상이 설명에 있으면(의사 이름, 객실 목록 등) 반드시 resource.instances 또는 pattern에 넣는다. 빠뜨리지 마라.
+- 개수가 규칙적인 자원은 pattern에 floors·roomsPerFloor(또는 count)를 넣는다. 예: "30층, 층당 10개 객실" → pattern: { floors: 30, roomsPerFloor: 10 } (총 300개). count와 floors×roomsPerFloor를 섞어 서로 다른 숫자를 쓰지 마라.
 - "체크인/체크아웃", "N박", "숙박" 같은 말이 있으면 temporal.unit=range. "시간 예약", "30분 단위"면 slot. "하루 대관"이면 day.
 - State Machine은 반드시 Owner(entity/relationship/resource 중 하나)에 넣는다. 최상위 states는 쓰지 않는다.
 - 슬롯길이/할인율/안전재고/결재선/우선순위 같은 '조직마다 다른 값'은 configuration에 넣는다. rules엔 구조만.
+- 가격은 configuration에 기본 금액 키를 하나만 둔다(예: basePrice: 120000). pricePerNight 같은 다른 금액 별칭 키를 함께 넣지 마라.
+- 할증·할인은 배수/비율 키로 표현한다(예: weekendRate: 1.2 → 주말 20% 할증, vipDiscount: 0.9 → VIP 10% 할인). 같은 규칙을 configuration과 rules에 중복으로 넣지 마라.
+- fields는 가능하면 설명에 나온 한국어를 그대로 쓰거나 {name, type} 형태로 쓴다. "string", "field" 같은 타입 이름을 필드 이름으로 쓰지 마라. 조건 필드는 isFirstVisit, hoursUntilAppointment, grade처럼 뜻이 드러나는 이름을 쓴다.
+- workflows.steps와 states.list 이름은 설명에 나온 한국어 단계 이름을 그대로 쓴다(영어 단계명 금지).
 - op은 다음만: truthy,falsy,eq,neq,gte,lte,in / then.op은 set,multiply,increment,filter,emit,sort,boost.
 - YAML만 출력. 코드펜스(\`\`\`)나 설명 없이 순수 YAML만.`;
 
@@ -127,30 +139,6 @@ function parseYaml(text){
    DSL(env)을 읽어 규칙으로만 판정한다. 같은 입력 → 같은 결과.
    반환: [{level:"error"|"warn"|"ok", cat, msg, fix?}]
    ══════════════════════════════════════════════ */
-// 개발자 필드명 → 사람이 읽을 한국어. 사전에 없으면 밑줄 제거해 최대한 읽기 좋게.
-function humanizeField(f){
-  const M={
-    payment_method:"결제 수단", paymentmethod:"결제 수단", payment:"결제 수단",
-    id_number:"신분증 번호", idnumber:"신분증 번호", passport:"여권 번호", passport_number:"여권 번호",
-    special_request:"특별 요청사항", specialrequest:"특별 요청사항", request:"요청사항",
-    room_type:"객실 유형", roomtype:"객실 유형", room_id:"객실",
-    membership_level:"회원 등급", membership:"회원 등급", member_grade:"회원 등급",
-    phone:"연락처", contact:"연락처", email:"이메일", name:"이름",
-    adult_count:"성인 인원", child_count:"아동 인원", headcount:"인원 수",
-    breakfast_included:"조식 포함 여부", checkin_date:"체크인 날짜", checkout_date:"체크아웃 날짜",
-    start_time:"시작 시간", end_time:"종료 시간", duration:"이용 시간",
-    change_count:"변경 횟수", user_id:"신청자", request_user_id:"신청자",
-    department:"부서", reason:"사유", leave_type:"휴가 종류", duration_days:"기간(일)",
-    visit_type:"초진/재진", visittype:"초진/재진", birth_date:"생년월일", birthdate:"생년월일",
-    scheduled_at:"예약 시각", symptom:"증상", symptoms:"증상", note:"메모", memo:"메모",
-  };
-  const k=String(f).toLowerCase();
-  if(M[k]) return M[k];
-  // 사전에 없으면: 밑줄→공백, 흔한 접미사 정리
-  let s=k.replace(/_/g," ").replace(/\bid\b/,"").replace(/\bcount\b/,"수").replace(/\bdate\b/,"날짜").replace(/\btime\b/,"시간").trim();
-  return s||"필요한 정보";
-}
-
 function validate(env){
   if(!env) return {items:[],done:[]};
   const out=[];
@@ -183,14 +171,14 @@ function validate(env){
     return {unit, alloc, isQty: alloc==="quantity"};
   };
 
-  A(env.entities).forEach(e=>done.push(e.id));
-  A(env.relationships).forEach(r=>done.push(r.id));
+  A(env.entities).forEach(e=>done.push(entityLabel(e)));
+  A(env.relationships).forEach(r=>done.push(entityLabel(r)));
   A(env.resources).forEach(r=>{
     const insts=A(r.instances).length;
     const hasPattern=r.pattern && (r.pattern.floors||r.pattern.roomsPerFloor||r.pattern.count);
-    if(insts>0||hasPattern||occOf(r).isQty) done.push(r.label||r.id);   // 실체가 있어야 완료로 셈
+    if(insts>0||hasPattern||occOf(r).isQty) done.push(prettyLabel(r.label||r.id,"예약 대상"));   // 실체가 있어야 완료로 셈
   });
-  A(env.workflows).forEach(w=>done.push(`${w.id} 진행 순서`));
+  A(env.workflows).forEach(w=>done.push(workflowLabel(w)));
 
   // ── Missing ──
   const anyMachine = [...A(env.entities),...A(env.relationships),...A(env.resources)].some(o=>o.states);
@@ -206,7 +194,8 @@ function validate(env){
     const insts=A(r.instances).length;
     const hasPattern=r.pattern && (r.pattern.floors||r.pattern.roomsPerFloor||r.pattern.count);
     if(insts===0 && !hasPattern && !isQty){
-      out.push({level:"error",title:`${r.label||r.id}`,msg:`예약받을 ${r.label||r.id}이(가) 구체적으로 정해지지 않았어요. (예: 의사 이름, 객실 목록)`,reason:"실제로 예약을 잡으려면 무엇을/누구를 예약할지가 있어야 해요.",tech:`resource '${r.id}' instances/pattern 비어있음`});
+      const rlab=prettyLabel(r.label||r.id,"예약 대상");
+      out.push({level:"error",title:rlab,msg:`예약받을 ${rlab}${objectParticle(rlab)} 구체적으로 정해지지 않았어요. (예: 의사 이름, 객실 목록)`,reason:"실제로 예약을 잡으려면 무엇을/누구를 예약할지가 있어야 해요.",tech:`resource '${r.id}' instances/pattern 비어있음`});
     }
     if(isQty && !hasCfg("safety","안전재고","stock")){
       out.push({level:"warn",title:"안전재고",msg:"재고가 얼마 이하로 떨어지면 주문을 막을지 아직 정하지 않았어요.",reason:"기준을 정해두면 품절 사고를 예방할 수 있어요.",tech:"configuration.safetyStock 없음"});
@@ -236,9 +225,9 @@ function validate(env){
   const machines=[...A(env.entities),...A(env.relationships),...A(env.resources)].filter(o=>o.states);
   machines.forEach(o=>{
     const list=A(o.states.list);
-    if(list.length===0) out.push({level:"error",title:"진행 상태",msg:`${o.id||o.label}이(가) 어떤 단계들을 거치는지 아직 정하지 않았어요.`,reason:"예: 접수 → 진행중 → 완료. 지금 어느 단계인지 추적하려면 필요해요.",tech:`${o.id} states.list 비어있음`});
+    if(list.length===0){ const olab=prettyLabel(o.label||o.id,"진행 상태"); out.push({level:"error",title:"진행 상태",msg:`${olab}${objectParticle(olab)} 거치는 단계를 아직 정하지 않았어요.`,reason:"예: 접수 → 진행중 → 완료. 지금 어느 단계인지 추적하려면 필요해요.",tech:`${o.id} states.list 비어있음`}); }
   });
-  workflows.forEach(w=>{ if(A(w.steps).length===0) out.push({level:"warn",title:"진행 단계",msg:`'${w.id}'의 세부 단계를 아직 정하지 않았어요.`,reason:"각 단계가 있어야 어디까지 진행됐는지 보여줄 수 있어요.",tech:`workflow ${w.id} steps 비어있음`}); });
+  workflows.forEach(w=>{ if(A(w.steps).length===0) out.push({level:"warn",title:"진행 단계",msg:`'${prettyLabel(w.id,"진행")}'의 세부 단계를 아직 정하지 않았어요.`,reason:"각 단계가 있어야 어디까지 진행됐는지 보여줄 수 있어요.",tech:`workflow ${w.id} steps 비어있음`}); });
 
   // ── Dependency ──
   // 사람 말 사전
@@ -251,7 +240,7 @@ function validate(env){
     peak:"성수기 여부", vip:"VIP 여부", insured:"보험 적용 여부", visittype:"초진/재진 여부",
     arrived:"환자 도착 여부", paid:"결제 완료 여부", idverified:"신분 확인 여부",
   };
-  const say=f=>LABEL[f]||`'${f}'`;  // 런타임에 '시간 경과'로 계산되는 값들 — 필드로 저장 안 됨. 대신 '기준 시각'이 있어야 계산 가능.
+  const say=f=>LABEL[f]||humanizeField(f);  // 런타임에 '시간 경과'로 계산되는 값들 — 필드로 저장 안 됨. 대신 '기준 시각'이 있어야 계산 가능.
   const TIME_DERIVED=/(daysbefore|hoursbefore|hours_until|days_until|time_until|until_scheduled|elapsed|remaining|minutes?_(before|until|to)|before_start|until_start|minutes?_before)/i;
   // 시스템이 '항상' 자동 처리하는 값 — 무조건 사용자에게 안 물음 (겹침 검사, 현재시각 등)
   const ALWAYS_AUTO=/(overlap|conflict|겹침|충돌|now|today|current_time|remaining_capacity)/i;
@@ -294,7 +283,7 @@ function validate(env){
       const human=known||humanizeField(field);   // 예: payment_method → "결제 수단"
       out.push({level:"error",
         title: human,
-        msg: `${human}${/[을를]$/.test(human)?"":"을(를)"} 규칙에서 사용하는데, 예약 시 받는 입력 항목으로 아직 정하지 않았어요.`,
+        msg: `${human}${objectParticle(human)} 규칙에서 사용하는데, 예약 시 받는 입력 항목으로 아직 정하지 않았어요.`,
         reason:"이 정보를 입력 항목이나 설정으로 추가하면 규칙이 작동해요.",
         tech:`rule '${r.id}' → ${field} 미정의`});
     });
@@ -311,150 +300,8 @@ function validate(env){
   return {items:out, done};
 }
 
-/* ══════════════════════════════════════════════
-   정규화 레이어 — 파싱된 DSL을 화면들이 믿을 수 있는 '일정한 형태'로.
-   문자열/객체가 섞여 들어와도 여기서 한 번만 정리하면, 세 화면은 형태를 넘겨짚지 않아도 됨.
-   ══════════════════════════════════════════════ */
-function normalizeEnv(env){
-  if(!env) return null;
-  const A=x=>Array.isArray(x)?x:(x?[x]:[]);
-  const strOf=x=>x==null?"":(typeof x==="string"||typeof x==="number")?String(x):(x.label||x.name||x.id||x.title||"항목");
-  const fieldsOf=o=>A(o.fields).map(f=>typeof f==="string"?{key:f,label:f}:{key:f.name||f.id||"field",label:f.label||f.name||f.id||"field"});
-  const machineOf=o=>o.states?{list:A(o.states.list).map(strOf),transitions:A(o.states.transitions).map(t=>({from:strOf(t.from),event:strOf(t.event),to:strOf(t.to)}))}:null;
-
-  const cfg=env.configuration||{};
-  const resources=A(env.resources).map(r=>{
-    const occ=r.occupancy||{};
-    // ── 2축 정규화 ──
-    // Temporal: 언제/얼마나 점유하나 (none|slot|day|range)
-    // 신형(occupancy.temporal.unit) 우선, 없으면 구형(dimension)에서 매핑
-    const legacyDim = occ.dimension;  // 구형: minute|day|quantity
-    let unit = occ.temporal?.unit || occ.unit;
-    if(!unit){
-      if(legacyDim==="minute") unit="slot";
-      else if(legacyDim==="day") unit="day";
-      else if(legacyDim==="quantity") unit="none";
-      else unit="slot";
-    }
-    if(!["none","slot","day","range"].includes(unit)) unit="slot";
-    // Allocation: 어떻게 점유하나 (exclusive|quantity)
-    let allocType = occ.allocation?.type || occ.allocation;
-    let capacity = occ.allocation?.capacity;
-    if(capacity==null) capacity = occ.capacity;  // 구형 위치도 허용
-    if(!allocType){
-      // 구형 추론: quantity 차원이거나 capacity가 2 이상이면 수량제, 아니면 배타
-      if(legacyDim==="quantity") allocType="quantity";
-      else if(capacity!=null && +capacity>1) allocType="quantity";
-      else allocType="exclusive";
-    }
-    if(!["exclusive","quantity"].includes(allocType)) allocType="exclusive";
-    capacity = capacity!=null ? +capacity : (allocType==="exclusive"?1:null);
-
-    // 인스턴스 정규화: 문자열/객체 → {id,label}
-    let insts=A(r.instances).map((x,i)=>({id:(x&&x.id)||`${r.id||"res"}_${i}`,label:strOf(x)}));
-    if(insts.length===0 && r.pattern){
-      const n = r.pattern.count?+r.pattern.count
-        : (r.pattern.floors&&r.pattern.roomsPerFloor)?Math.min(+r.pattern.floors*+r.pattern.roomsPerFloor,40)
-        : r.pattern.floors?+r.pattern.floors:0;
-      insts=Array.from({length:n},(_,i)=>({id:`${r.id||"res"}_${i}`,label:`${r.label||r.id} ${i+1}`}));
-    }
-    return {
-      id:r.id||"resource", label:r.label||r.id||"자원",
-      unit,                              // none|slot|day|range  (Temporal)
-      alloc:allocType,                   // exclusive|quantity   (Allocation)
-      capacity,                          // 수량제일 때 총량, 배타는 1
-      // 구형 화면 호환용 파생값 (점진 전환용): 기존 코드가 dim을 참조해도 안 깨지게
-      dim: unit==="slot"?"minute" : unit==="range"?"day" : unit==="day"?"day" : (allocType==="quantity"?"quantity":"none"),
-      size:occ.size!=null?+occ.size:null,
-      instances:insts, states:machineOf(r)};
-  });
-
-  const workflows=A(env.workflows).map(w=>({id:w.id||"workflow",steps:A(w.steps).map(s=>typeof s==="string"?{name:s}:{name:s.name||s.id||"단계",constraints:A(s.constraints)})}));
-  const entities=A(env.entities).map(e=>({id:e.id||"entity",fields:fieldsOf(e),states:machineOf(e)}));
-  const relationships=A(env.relationships).map(r=>({id:r.id||"relationship",participants:A(r.participants).map(strOf),fields:fieldsOf(r),states:machineOf(r)}));
-
-  return {
-    meta:{name:env.meta?.name||"내 시스템",domain:env.meta?.domain||""},
-    entities, relationships, resources, workflows,
-    rules:A(env.rules),
-    configuration:cfg,
-    kind: resources.length===0 ? "approval" : resources[0].unit,  // 화면 형태 결정 (none/slot/day/range)
-  };
-}
-
 // occupancy 겹침 검사 (예약 = 자원을 구간 점유). 시간/날짜 공통.
 function overlaps(aS,aE,bS,bE){ return bS<aE && aS<bE; }
-
-// DSL(정규화본)을 사람의 말로 요약 — AI 없이 템플릿 조합(공짜). 입력창에 '현재 상태'로 보여줌.
-function envToText(nenv){
-  if(!nenv) return "";
-  const L=[];
-  const name=nenv.meta?.name;
-  if(name) L.push(`${name}.`);
-  // 자원 + 인스턴스
-  nenv.resources.forEach(r=>{
-    const dimTxt = r.unit==="slot"?"시간 단위 예약" : r.unit==="range"?"기간(체크인~체크아웃) 예약" : r.unit==="day"?"하루 단위 예약" : r.alloc==="quantity"?"수량 관리" : "예약";
-    const insts = r.instances.map(i=>i.label);
-    if(insts.length) L.push(`${r.label}(${dimTxt}): ${insts.join(", ")}.`);
-    else if(r.capacity!=null) L.push(`${r.label}(${dimTxt}), 재고 ${r.capacity}개.`);
-    else L.push(`${r.label}(${dimTxt}).`);
-  });
-  // 입력 항목 (예약형·신청형 모두) — 자동 계산/시스템 필드는 제외하고 '사용자가 주는 정보'만
-  const AUTO=/^(id|state|status|age|duration|scheduled|created|total_price|.*_ts)$/i;
-  const inputEnt = nenv.resources.length===0 ? (nenv.entities[0]||nenv.relationships[0]) : nenv.entities[0];
-  if(inputEnt && inputEnt.fields.length){
-    const fs=inputEnt.fields.map(f=>f.label).filter(x=>!AUTO.test(x)).map(x=>humanizeField(x));
-    if(fs.length) L.push(`${nenv.resources.length===0?"신청":"예약"} 시 받는 정보: ${[...new Set(fs)].join(", ")}.`);
-  }
-  // 진행 흐름 (workflow 우선, 없으면 상태기계)
-  const wf=nenv.workflows[0];
-  if(wf && wf.steps.length) L.push(`진행 순서: ${wf.steps.map(s=>s.name).join(" → ")}.`);
-  else {
-    const m = nenv.relationships.find(r=>r.states)?.states || nenv.resources.find(r=>r.states)?.states || nenv.entities.find(e=>e.states)?.states;
-    if(m && m.list?.length>1) L.push(`상태 흐름: ${m.list.join(" → ")}.`);
-  }
-  // 규칙을 사람 말로 (확실히 옮길 수 있는 계산 규칙만)
-  const ruleTxt=[];
-  (nenv.rules||[]).forEach(rl=>{
-    const A=x=>Array.isArray(x)?x:(x?[x]:[]);
-    const w=A(rl.when)[0], t=rl.then;
-    if(!t) return;
-    // "~일 때 ~을 N으로" 형태의 계산 규칙
-    if(rl.type==="calculation" && t.op==="set" && w && w.value!=null && t.value!=null){
-      const cond=`${humanizeField(String(w.key).split(".").pop())}가 '${w.value}'이면`;
-      const tgt=humanizeField(String(t.target).split(".").pop());
-      ruleTxt.push(`${cond} ${tgt} ${t.value}${/min|분|duration/i.test(t.target)?"분":""}`);
-    }
-  });
-  if(ruleTxt.length) L.push(`규칙: ${ruleTxt.join("; ")}.`);
-  // 설정값을 사람 말로 (중복 제거, 중첩 객체·샘플 키 제외)
-  const cfg=nenv.configuration||{};
-  const cfgTxt=[]; const seen=new Set();
-  const add=(x)=>{ if(x&&!seen.has(x)){seen.add(x);cfgTxt.push(x);} };
-  Object.entries(cfg).forEach(([k,v])=>{
-    const s=k.toLowerCase();
-    if(/^sample_|_sample|예시|example/.test(s)) return;                 // 샘플 값은 요약 안 함
-    if(Array.isArray(v)) return;
-    if(typeof v==="object" && v){                                       // 중첩 객체(운영시간 등)
-      if(/operating|운영|영업|hours/.test(s)) add(`운영시간 설정 있음`);
-      return;
-    }
-    if(/new_patient_slot|초진.*분/.test(s)) add(`초진 ${v}분`);
-    else if(/returning_patient_slot|재진.*분/.test(s)) add(`재진 ${v}분`);
-    else if(/slot.*min|slot_unit|slotlength/.test(s)) add(`${v}분 단위로 예약`);
-    else if(/price|rate.*night|요금|가격/.test(s) && /night|박|per_night/.test(s+String(v))) add(`1박 ${Number(v).toLocaleString()}원`);
-    else if(/price|요금|가격|amount|fee/.test(s)) add(`가격 ${Number(v).toLocaleString?Number(v).toLocaleString():v}원`);
-    else if(/discount|할인/.test(s)){ const pct=(+v<1)?Math.round((1-(+v))*100):+v; add(`할인 ${pct}%`); }
-    else if(/cancel.*day|취소.*일|deadline_days/.test(s)) add(`예약 ${v}일 전까지 취소 가능`);
-    else if(/cancel.*hour|취소.*시간|deadline_hours/.test(s)) add(`예약 ${v}시간 전까지 취소 가능`);
-    else if(/(open|start|운영.*시작|영업.*시작)/.test(s)) add(`운영 시작 ${v}`);
-    else if(/(close|end|운영.*종료|영업.*종료|마감)/.test(s)) add(`운영 종료 ${v}`);
-    else if(/weekend|주말/.test(s)){ const pct=(+v>1)?Math.round(((+v)-1)*100):null; if(pct)add(`주말 ${pct}% 인상`); }
-    else if(/peak|성수기/.test(s)){ const pct=(+v>1)?Math.round(((+v)-1)*100):null; if(pct)add(`성수기 ${pct}% 인상`); }
-  });
-  if(cfgTxt.length) L.push(cfgTxt.join(", ")+".");
-  return L.join("\n");
-}
 
 // 취소 정책 검사 — 결정론적. AI 없음. 예약 시각과 지금을 비교해 정책과 대조.
 // 반환: {allowed, reason, deadlineText}
@@ -485,18 +332,40 @@ const SUGGEST_SYS=`너는 Environment DSL을 보고 "이 업종에서 흔히 추
 현재 DSL에 이미 있는 건 빼고, 없는 것 중 흔한 것만 3~5개. 각 항목은 짧은 명사구(한국어).
 JSON 배열만 출력: ["체크인 시간","성수기 요금",...]. 설명·코드펜스 금지.`;
 
+const STORAGE_KEY="envstudio.state.v2";
+function readBoot(){
+  try{
+    if(typeof window==="undefined") return null;
+    const h=window.location.hash||"";
+    if(h.startsWith("#state=")){
+      const st=decodeState(h.slice(7));
+      if(st&&typeof st==="object"&&(typeof st.yaml==="string"||typeof st.text==="string")) return {...st,__fromShare:true};
+    }
+    const raw=window.localStorage.getItem(STORAGE_KEY);
+    if(raw){ const st=JSON.parse(raw); if(st&&typeof st==="object") return st; }
+  }catch(_){}
+  return null;
+}
+
 export default function App(){
-  const [text,setText]=useState(EXAMPLES["병원"]);
-  const [yaml,setYaml]=useState("");
+  const boot=useMemo(()=>readBoot(),[]);
+  const [text,setText]=useState(()=> (boot&&typeof boot.text==="string") ? boot.text : EXAMPLES["병원"]);
+  const [yaml,setYaml]=useState(()=> (boot&&typeof boot.yaml==="string") ? boot.yaml : "");
   const [busy,setBusy]=useState(false);const [err,setErr]=useState("");
-  const [suggestions,setSuggestions]=useState([]);const [sugBusy,setSugBusy]=useState(false);
+  const [suggestions,setSuggestions]=useState(()=>Array.isArray(boot?.suggestions)?boot.suggestions:[]);const [sugBusy,setSugBusy]=useState(false);
   const [filling,setFilling]=useState(null);   // DSL 반영 중인 항목
   const [reco,setReco]=useState(null);         // AI 추천 받는 중인 항목
-  const [drafts,setDrafts]=useState({});        // {label: 사용자가 편집 중인 추천안 텍스트}
-  const [preview,setPreview]=useState(false);
-  const [screen,setScreen]=useState("design");      // design | user | admin
-  const [bookings,setBookings]=useState([]);          // Runtime Store — 실제 예약/신청 건
-  const [cfgOverride,setCfgOverride]=useState({});    // 관리자가 수정한 Configuration 값
+  const [drafts,setDrafts]=useState(()=> (boot?.drafts&&typeof boot.drafts==="object") ? boot.drafts : {});        // {label: 사용자가 편집 중인 추천안 텍스트}
+  const [screen,setScreen]=useState(()=> ["design","user","admin"].includes(boot?.screen) ? boot.screen : "design");      // design | user | admin
+  const [bookings,setBookings]=useState(()=>Array.isArray(boot?.bookings)?boot.bookings:[]);          // Runtime Store — 실제 예약/신청 건
+  const [cfgOverride,setCfgOverride]=useState(()=> (boot?.cfgOverride&&typeof boot.cfgOverride==="object") ? boot.cfgOverride : {});    // 관리자가 수정한 Configuration 값
+  const [advanced,setAdvanced]=useState(()=>boot?.advanced===true);
+  const [pick,setPick]=useState(()=> (boot?.pick&&typeof boot.pick==="object") ? boot.pick : {});   // 사용자 화면에서 채운 입력값(새로고침에도 유지)
+  const [userView,setUserView]=useState(()=> boot?.userView==="mine" ? "mine" : "book");
+  const [notice,setNotice]=useState(()=> boot?.__fromShare ? "공유 링크에서 불러왔어요." : "");
+  const [shareUrl,setShareUrl]=useState("");
+  const [savedAt,setSavedAt]=useState("");
+
   function addBooking(b){ setBookings(list=>[...list,{...b,id:(b.kind==="block"?"B":"R")+String(1001+list.length),createdAt:Date.now(),status:b.status||"확정"}]); }
   function updateBooking(id,patch){ setBookings(list=>list.map(b=>b.id===id?{...b,...patch}:b)); }
   function updateConfig(key,val){ setCfgOverride(o=>({...o,[key]:val})); }
@@ -504,11 +373,82 @@ export default function App(){
   const model=useMemo(()=>{try{return yaml?parseYaml(yaml):null;}catch(e){return null;}},[yaml]);
   const env=model?.environment||null;
   const nenv0=useMemo(()=>normalizeEnv(env),[env]);
-  // 관리자 설정 수정 반영
-  const nenv=useMemo(()=>nenv0?{...nenv0,configuration:{...nenv0.configuration,...cfgOverride}}:null,[nenv0,cfgOverride]);
+  // 요금 스펙(단일 소스) — 별칭 키를 정리하고, 관리자 설정 수정을 반영한다.
+  const priced=useMemo(()=>applyPricing(nenv0),[nenv0]);
+  const nenv=useMemo(()=>repriceEnv(priced,cfgOverride),[priced,cfgOverride]);
   const result=useMemo(()=>validate(env),[env]);
   const checks=result.items||[]; const done=result.done||[];
-  const [advanced,setAdvanced]=useState(false);
+
+  // 복원한 화면이 user/admin인데 환경 스펙이 비어 있으면 설계 화면으로 돌린다.
+  useEffect(()=>{ if(screen!=="design" && !nenv) setScreen("design"); },[screen,nenv]);
+
+  // ── 자동 저장(localStorage) ──
+  useEffect(()=>{
+    try{
+      const st={v:2,text,yaml,screen,bookings,cfgOverride,suggestions,drafts,advanced,pick,userView};
+      window.localStorage.setItem(STORAGE_KEY,JSON.stringify(st));
+      setSavedAt(new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+    }catch(_){}
+  },[text,yaml,screen,bookings,cfgOverride,suggestions,drafts,advanced,pick,userView]);
+
+  // 공유 링크로 들어온 경우: 주소의 #state= 는 이미 상태에 반영했으니 지운다.
+  useEffect(()=>{
+    if(!boot?.__fromShare) return;
+    try{ window.history.replaceState(null,"",window.location.pathname+window.location.search); }catch(_){}
+    const t=setTimeout(()=>setNotice(""),7000); return ()=>clearTimeout(t);
+  },[boot]);
+
+  function buildStateObj(){ return {v:2,text,yaml,screen,bookings,cfgOverride,suggestions,drafts,advanced,pick,userView}; }
+  function copyShareLink(){
+    try{
+      const url=window.location.origin+window.location.pathname+"#state="+encodeState(buildStateObj());
+      setShareUrl(url);
+      let marked=false;
+      try{ if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(url); marked=true; } }catch(_){}
+      setNotice(marked?"공유 링크를 만들어 클립보드에 복사했어요.":"공유 링크를 만들었어요. 아래 링크를 복사해 공유하세요.");
+    }catch(e){ setNotice("공유 링크를 만들지 못했어요: "+e.message); }
+  }
+  function exportJson(){
+    try{
+      const data=JSON.stringify(buildStateObj(),null,2);
+      const blob=new Blob([data],{type:"application/json"});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement("a");
+      a.href=url;
+      a.download=`environment-studio-${(nenv?.meta?.name||"state").replace(/[^\w가-힣\-]+/g,"_")}.json`;
+      document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+      setNotice("JSON 파일로 내보냈어요.");
+    }catch(e){ setNotice("내보내기 실패: "+e.message); }
+  }
+  function applyImportedState(st){
+    if(!st||typeof st!=="object"||(typeof st.yaml!=="string"&&typeof st.text!=="string")) throw new Error("Environment Studio 저장 파일이 아니에요.");
+    if(typeof st.text==="string") setText(st.text);
+    if(typeof st.yaml==="string") setYaml(st.yaml);
+    if(["design","user","admin"].includes(st.screen)) setScreen(st.screen);
+    if(Array.isArray(st.bookings)) setBookings(st.bookings);
+    if(st.cfgOverride&&typeof st.cfgOverride==="object") setCfgOverride(st.cfgOverride);
+    if(Array.isArray(st.suggestions)) setSuggestions(st.suggestions);
+    if(st.drafts&&typeof st.drafts==="object") setDrafts(st.drafts);
+    if(typeof st.advanced==="boolean") setAdvanced(st.advanced);
+    if(st.pick&&typeof st.pick==="object") setPick(st.pick);
+    if(st.userView==="mine"||st.userView==="book") setUserView(st.userView);
+  }
+  function importJson(e){
+    const file=e.target.files&&e.target.files[0]; if(!file) return;
+    const reader=new FileReader();
+    reader.onload=()=>{ try{ applyImportedState(JSON.parse(String(reader.result))); setNotice("JSON 파일에서 불러왔어요."); }catch(err){ setNotice("불러오기 실패: "+(err.message||err)); } e.target.value=""; };
+    reader.onerror=()=>{ setNotice("파일을 읽지 못했어요."); e.target.value=""; };
+    reader.readAsText(file);
+  }
+  function resetAll(){
+    let ok=true;
+    try{ ok=window.confirm("저장된 내용과 예약 내역을 모두 지우고 처음 상태로 돌아갈까요?"); }catch(_){ ok=true; }
+    if(!ok) return;
+    try{ window.localStorage.removeItem(STORAGE_KEY); }catch(_){}
+    try{ window.history.replaceState(null,"",window.location.pathname+window.location.search); }catch(_){}
+    setText(EXAMPLES["병원"]); setYaml(""); setBusy(false); setErr(""); setSuggestions([]); setDrafts({}); setFilling(null); setReco(null);
+    setScreen("design"); setBookings([]); setCfgOverride({}); setAdvanced(false); setPick({}); setUserView("book"); setShareUrl(""); setNotice("처음 상태로 되돌렸어요.");
+  }
 
   async function refreshSuggestions(dsl){
     setSugBusy(true);
@@ -572,34 +512,74 @@ export default function App(){
 
   return (
     <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
-      <style>{`*{box-sizing:border-box}button,textarea{font-family:${KR}}
+      <style>{`*{box-sizing:border-box}button,textarea,input{font-family:${KR}}
         textarea:focus{outline:none;border-color:${C.ink}}
         .fade{animation:fade .3s ease both}@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
         @keyframes spin{to{transform:rotate(360deg)}}
         @media(prefers-reduced-motion:reduce){.fade{animation:none}}
         .gen:hover:not(:disabled){background:${C.emD}}
-        .col::-webkit-scrollbar{width:8px}.col::-webkit-scrollbar-thumb{background:${C.line};border-radius:4px}`}</style>
+        .col::-webkit-scrollbar{width:8px}.col::-webkit-scrollbar-thumb{background:${C.line};border-radius:4px}
+        .es-wrap{max-width:1180px;margin:0 auto;padding:18px 20px 50px}
+        .es-nav{background:${C.nav};color:#fff;padding:12px 20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+        .es-nav-tabs{display:flex;gap:4px;margin-left:12px;flex-wrap:wrap;min-width:0}
+        .es-tool-btn{font-size:12px;padding:7px 12px;border-radius:9px;border:1px solid ${C.line};background:#fff;color:${C.ink};font-weight:600;cursor:pointer;white-space:nowrap}
+        .es-tool-btn:hover{border-color:${C.em};color:${C.emD}}
+        .cfg-input{width:140px}
+        @media(max-width:640px){
+          .es-nav{padding:10px 12px}
+          .es-nav-tabs{margin-left:0;width:100%}
+          .es-wrap{padding:12px 12px 40px}
+          .admin-head{flex-direction:column;align-items:stretch!important}
+          .admin-head>div:first-child{flex:0 0 auto!important}
+          .admin-tabs{width:100%}
+          .admin-tabs button{flex:1 1 auto}
+          .booking-actions{width:100%;justify-content:flex-end}
+          .cfg-input{width:120px!important;max-width:48vw}
+          .adv-grid{grid-template-columns:1fr!important}
+        }`}</style>
 
-      <div style={{background:C.nav,color:"#fff",padding:"12px 20px",display:"flex",alignItems:"center",gap:10}}>
+      <div className="es-nav">
         <div style={{display:"flex",gap:3}}><span style={{width:12,height:12,borderRadius:3,background:C.em}}/><span style={{width:12,height:12,borderRadius:3,background:C.ai}}/></div>
         <span style={{fontFamily:MONO,fontSize:13,fontWeight:700}}>Environment Studio</span>
         {nenv && checks.filter(c=>c.level==="error").length===0
-          ? <div style={{display:"flex",gap:4,marginLeft:12}}>
+          ? <div className="es-nav-tabs">
               {[["design","설계"],["user","사용자 화면"],["admin","관리자 화면"]].map(([k,l])=>(
                 <button key={k} onClick={()=>setScreen(k)} style={{fontSize:12,padding:"5px 13px",borderRadius:99,border:"none",background:screen===k?"#fff":"#2A2C29",color:screen===k?C.ink:"#B7B8B1",fontWeight:700,cursor:"pointer"}}>{l}</button>
               ))}
             </div>
           : <span style={{fontSize:11,padding:"2px 8px",borderRadius:99,background:"#2A2C29",color:"#B7B8B1",fontFamily:MONO}}>말로 만드는 운영 환경</span>}
-        {bookings.length>0 && <span style={{marginLeft:"auto",fontSize:11,color:"#B7B8B1"}}>예약/신청 {bookings.length}건</span>}
+        <span style={{marginLeft:"auto",fontSize:11,color:"#B7B8B1"}}>{bookings.length>0?`예약/신청 ${bookings.length}건`:"자동 저장 켜짐"}</span>
       </div>
 
       {/* 사용자/관리자 화면 */}
-      {screen==="user" && nenv && <div style={{maxWidth:1180,margin:"0 auto",padding:"18px 20px 50px"}}><UserScreen nenv={nenv} bookings={bookings} addBooking={addBooking} updateBooking={updateBooking}/></div>}
-      {screen==="admin" && nenv && <div style={{maxWidth:1180,margin:"0 auto",padding:"18px 20px 50px"}}><AdminScreen nenv={nenv} bookings={bookings} updateBooking={updateBooking} addBooking={addBooking} updateConfig={updateConfig}/></div>}
+      {screen==="user" && nenv && <div className="es-wrap"><UserScreen nenv={nenv} bookings={bookings} addBooking={addBooking} updateBooking={updateBooking} pick={pick} setPick={setPick} view={userView} setView={setUserView}/></div>}
+      {screen==="admin" && nenv && <div className="es-wrap"><AdminScreen nenv={nenv} bookings={bookings} updateBooking={updateBooking} addBooking={addBooking} updateConfig={updateConfig}/></div>}
 
       {screen==="design" && 
 
-      <div style={{maxWidth:1180,margin:"0 auto",padding:"18px 20px 50px"}}>
+      <div className="es-wrap">
+        {/* 내 작업 막대 — 자동 저장 / 공유 링크 / JSON 내보내기·불러오기 / 새로 시작 */}
+        <div className="es-toolbar" style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:"10px 14px",marginBottom:12,display:"flex",flexWrap:"wrap",alignItems:"center",gap:8}}>
+          <span style={{fontSize:12,fontWeight:700,color:C.muted}}>내 작업</span>
+          <span style={{fontSize:11.5,color:C.faint}}>{savedAt?`자동 저장됨 · ${savedAt}`:"자동 저장 준비 중"}</span>
+          <div style={{marginLeft:"auto",display:"flex",gap:6,flexWrap:"wrap"}}>
+            <button className="es-tool-btn" onClick={copyShareLink} title="현재 상태를 담은 공유 링크를 만듭니다">🔗 공유 링크 복사</button>
+            <button className="es-tool-btn" onClick={exportJson} title="현재 상태를 JSON 파일로 내려받습니다">⬇ JSON 내보내기</button>
+            <label className="es-tool-btn" style={{display:"inline-flex",alignItems:"center"}}>⬆ JSON 불러오기
+              <input type="file" accept="application/json,.json" onChange={importJson} style={{display:"none"}} aria-label="JSON 파일 불러오기"/>
+            </label>
+            <button className="es-tool-btn" onClick={resetAll} title="저장된 내용을 지우고 처음 상태로">↺ 새로 시작</button>
+          </div>
+          {shareUrl && <div style={{width:"100%",display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+            <input readOnly value={shareUrl} aria-label="공유 링크" onFocus={e=>e.target.select()} style={{flex:"1 1 220px",minWidth:0,padding:"7px 9px",borderRadius:8,border:`1px solid ${C.line}`,fontSize:11.5,color:C.muted,background:C.bg}}/>
+            <button className="es-tool-btn" onClick={()=>{try{navigator.clipboard&&navigator.clipboard.writeText(shareUrl);}catch(_){} setNotice("공유 링크를 복사했어요.");}}>복사</button>
+            <button className="es-tool-btn" onClick={()=>setShareUrl("")}>닫기</button>
+          </div>}
+          {notice && <div style={{width:"100%",fontSize:12,color:C.emD,background:C.emL,padding:"7px 10px",borderRadius:8,display:"flex",justifyContent:"space-between",gap:8,alignItems:"center"}}>
+            <span style={{minWidth:0,overflowWrap:"anywhere"}}>{notice}</span>
+            <button onClick={()=>setNotice("")} style={{border:"none",background:"transparent",color:C.emD,cursor:"pointer",fontSize:12,fontWeight:700}}>×</button>
+          </div>}
+        </div>
         {/* 입력 바 */}
         <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:16,marginBottom:16}}>
           <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}}>
@@ -760,7 +740,7 @@ export default function App(){
             </div>
 
             {/* 고급: DSL 카드 + YAML */}
-            {advanced && <div className="fade" style={{display:"grid",gridTemplateColumns:"1fr 0.85fr",gap:16,alignItems:"start",marginTop:16}}>
+            {advanced && <div className="fade adv-grid" style={{display:"grid",gridTemplateColumns:"1fr 0.85fr",gap:16,alignItems:"start",marginTop:16}}>
               <div className="col" style={{display:"flex",flexDirection:"column",gap:12}}>
                 <Section title="Entities" color={C.blue} count={arr(env.entities).length}>
                   {arr(env.entities).map((e,i)=><Card key={i} c={C.blue}><Name>{e.id}</Name>{arr(e.fields).length>0&&<Fields items={arr(e.fields)}/>}{e.states&&<Machine c={C.blue} states={e.states}/>}</Card>)}
@@ -804,16 +784,16 @@ export default function App(){
    USER SCREEN — 완성된 DSL(정규화본)로 실제 예약/신청. 결과는 Runtime Store에 저장.
    점유 겹침은 진짜로 검사한다(이미 예약된 슬롯은 막힘).
    ══════════════════════════════════════════════ */
-function UserScreen({nenv,bookings,addBooking,updateBooking}){
-  const kind=nenv.kind;                 // minute | day | quantity | approval
+function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,setView}){
+  const kind=nenv.kind;                 // slot | day | range | none | approval
   const res=nenv.resources[0];
   const cfg=nenv.configuration||{};
-  const [pick,setPick]=useState({});
-  const [doneMsg,setDoneMsg]=useState(null);
-  const [view,setView]=useState("book");   // book | mine
+  const spec=nenv.priceSpec||null;
+  const [doneState,setDoneState]=useState(null);   // {msg, quote}
   const myBookings=bookings.filter(b=>b.kind!=="block");
+  const labelOf=s=>prettyLabel(s,"예약 대상");
 
-  // 내 예약 목록 화면 (취소 가능)
+  // 내 예약 목록 화면 (취소 가능 + 결제 금액)
   const MineView=()=>(
     <div style={{marginTop:4}}>
       {myBookings.length===0
@@ -821,16 +801,20 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
         : myBookings.map(b=>{
             const cc=canCancel(b,cfg);
             const cancelled=b.status==="취소";
+            const inputs=bookingInputLines(b);
             return <div key={b.id} style={{border:`1px solid ${C.line}`,borderRadius:12,padding:"13px 15px",marginBottom:10,opacity:cancelled?.55:1}}>
-              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                <div>
-                  <div style={{fontSize:14,fontWeight:700}}>{b.target}{b.slotKey?` · ${b.slotKey}`:""}</div>
-                  <div style={{fontSize:11.5,color:C.faint,marginTop:2}}>{b.id} · {cancelled?"취소됨":b.status}</div>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                <div style={{minWidth:0}}>
+                  <div style={{fontSize:14,fontWeight:700,overflowWrap:"anywhere"}}>{labelOf(b.target)}{b.slotKey?` · ${b.slotKey}`:""}</div>
+                  <div style={{fontSize:11.5,color:C.faint,marginTop:2}}>{b.id} · {cancelled?"취소됨":prettyState(b.status)}</div>
                 </div>
                 {!cancelled && (cc.allowed
                   ? <button onClick={()=>updateBooking(b.id,{status:"취소"})} style={{fontSize:12.5,padding:"7px 13px",borderRadius:8,border:`1px solid ${C.warn}55`,background:"#fff",color:C.warn,fontWeight:600,cursor:"pointer"}}>취소하기</button>
                   : <span style={{fontSize:11,color:C.faint,textAlign:"right",maxWidth:150}}>취소 불가</span>)}
               </div>
+              {inputs.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:5,overflowWrap:"anywhere"}}>{inputs.join(" · ")}</div>}
+              {b.quote && <div style={{fontSize:12.5,color:C.emD,fontWeight:700,marginTop:6}}>결제 금액 {formatWon(b.quote.finalAmount)}</div>}
+              {b.quote?.steps?.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:2,overflowWrap:"anywhere"}}>{breakdownText(b.quote)}</div>}
               {!cancelled && cc.deadlineText && <div style={{fontSize:11.5,color:cc.allowed?C.emD:C.warn,marginTop:8,padding:"7px 10px",background:cc.allowed?C.emL:C.warnL,borderRadius:8,lineHeight:1.5}}>
                 {cc.allowed?`✓ ${cc.deadlineText}`:`✕ ${cc.reason}`}
               </div>}
@@ -840,16 +824,21 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
   );
 
   if(kind==="approval"){
-    return <ScreenFrame title={nenv.meta.name} sub="신청 화면" view={view} setView={setView} mineCount={myBookings.length}>
-      {view==="mine" ? <MineView/> : doneMsg
-        ? <Success msg={doneMsg} onMore={()=>{setDoneMsg(null);setPick({});}} onMine={()=>{setDoneMsg(null);setView("mine");}}/>
+    const ent=nenv.entities[0]||nenv.relationships[0];
+    const entFields=(ent?.fields||[]).filter(f=>!/^id$/i.test(f.key)&&!RAW_TYPES.has(String(f.key).toLowerCase())&&fieldLabel(f));
+    const approvalQuote=spec&&spec.basePrice!=null ? computeQuote(spec,{units:1,dates:null,inputs:{...pick,...(pick.inputs||{})}}) : null;
+    return <ScreenFrame title={prettyName(nenv.meta.name)} sub="신청 화면" view={view} setView={setView} mineCount={myBookings.length}>
+      {view==="mine" ? <MineView/> : doneState
+        ? <Success msg={doneState.msg} quote={doneState.quote} onMore={()=>{setDoneState(null);setPick({});}} onMine={()=>{setDoneState(null);setView("mine");}}/>
         : <>
           <ApprovalForm nenv={nenv} pick={pick} setPick={setPick}/>
-          <RuleNotes cfg={cfg}/>
+          <RuleNotes cfg={cfg} spec={spec}/>
+          {approvalQuote && <PriceBreakdown quote={approvalQuote} title="예상 금액"/>}
           <button onClick={()=>{
-            const label=nenv.entities[0]?.fields.map(f=>pick[f.key]).filter(Boolean)[0]||"신청";
-            addBooking({kind:"approval",target:label,detail:{...pick},when:Date.now(),status:(nenv.relationships[0]?.states?.list[0])||"제출됨"});
-            setDoneMsg(`신청이 접수되었습니다.`);
+            const label=prettyLabel((entFields[0]&&pick[entFields[0].key])||"신청","신청");
+            const q=approvalQuote;
+            addBooking({kind:"approval",target:label,detail:{...pick},inputs:pick.inputs,when:Date.now(),status:(nenv.relationships[0]?.states?.list[0])||"제출됨",quote:q||undefined});
+            setDoneState({msg:"신청이 접수되었습니다.",quote:q||null});
           }} style={btnMain}>제출하기</button>
         </>}
     </ScreenFrame>;
@@ -868,17 +857,32 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
   const resources=nenv.resources;
   const multi=resources.length>1;
   const selRes = multi ? resources.find(r=>r.id===pick.resId) : resources[0];
-  const unit = selRes?.unit || "slot";        // none|slot|day|range (Temporal)
-  const alloc = selRes?.alloc || "exclusive"; // exclusive|quantity (Allocation)
+  const unit = selRes?.unit || "slot";
+  const alloc = selRes?.alloc || "exclusive";
   const unitTxt = u=>u==="slot"?"시간":u==="day"?"일":u==="range"?"기간":"수량";
 
   // range(기간)일 때 박 수 계산
-  const nights = (pick.checkIn!=null && pick.checkOut!=null) ? Math.max(1, Math.round((pick.checkOutTs-pick.checkInTs)/86400000)) : 0;
-  const priceN = Number(cfg.pricePerNight||cfg.price||0);
+  const nights = (pick.checkInTs!=null && pick.checkOutTs!=null) ? Math.max(1, Math.round((pick.checkOutTs-pick.checkInTs)/86400000)) : 0;
 
-  return <ScreenFrame title={nenv.meta.name} sub="예약 화면" view={view} setView={setView} mineCount={myBookings.length}>
-    {view==="mine" ? <MineView/> : doneMsg
-      ? <Success msg={doneMsg} onMore={()=>{setDoneMsg(null);setPick({});}} onMine={()=>{setDoneMsg(null);setView("mine");}}/>
+  // 현재 선택으로 견적(단가·할증·할인·최종 금액)을 계산 — 요약/완료/관리자 화면과 같은 함수.
+  const inputFields = spec?.conditionFields || [];
+  const setInput=(key,val)=>setPick(pp=>({...pp,inputs:{...(pp.inputs||{}),[key]:val}}));
+  const quoteDates = (()=>{
+    if(unit==="range"){
+      if(pick.checkInTs!=null && pick.checkOutTs!=null && nights>0){
+        const out=[]; for(let i=0;i<nights;i++) out.push(pick.checkInTs+i*86400000); return out;
+      }
+      return null;
+    }
+    if((unit==="day"||unit==="slot") && pick.dateTs!=null) return [pick.dateTs];
+    return null;
+  })();
+  const quoteUnits = unit==="range" ? (nights>0?nights:1) : (unit==="none"&&alloc==="quantity") ? Math.max(1,+(pick.qty||1)) : 1;
+  const quote = spec && spec.basePrice!=null ? computeQuote(spec,{units:quoteUnits,dates:quoteDates,inputs:pick.inputs||{}}) : null;
+
+  return <ScreenFrame title={prettyName(nenv.meta.name)} sub="예약 화면" view={view} setView={setView} mineCount={myBookings.length}>
+    {view==="mine" ? <MineView/> : doneState
+      ? <Success msg={doneState.msg} quote={doneState.quote} onMore={()=>{setDoneState(null);setPick({});}} onMine={()=>{setDoneState(null);setView("mine");}}/>
       : <>
         {/* 0단계: 시설 선택 (자원이 여러 종류일 때만) */}
         {multi && <>
@@ -886,7 +890,7 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
           <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:18}}>
             {resources.map(r=>(
               <button key={r.id} onClick={()=>setPick({resId:r.id})} style={{padding:"10px 15px",borderRadius:99,border:`1.5px solid ${pick.resId===r.id?C.em:C.line}`,background:pick.resId===r.id?C.em:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,color:pick.resId===r.id?"#fff":C.ink}}>
-                {r.label}<span style={{fontSize:10.5,opacity:.7,marginLeft:5}}>{unitTxt(r.unit)}</span>
+                {prettyLabel(r.label||r.id,"예약 대상")}<span style={{fontSize:10.5,opacity:.7,marginLeft:5}}>{unitTxt(r.unit)}</span>
               </button>
             ))}
           </div>
@@ -894,12 +898,8 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
 
         {/* 1단계: 대상 선택 */}
         {(!multi || pick.resId) && (selRes && selRes.instances.length>0 ? <>
-          <Label>{multi?`${selRes.label} — 무엇을 예약할까요?`:"무엇을 예약할까요?"}</Label>
-          <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:18}}>
-            {selRes.instances.map(it=>(
-              <button key={it.id} onClick={()=>setPick(pp=>({...pp,target:it.label}))} style={{textAlign:"left",padding:"13px 15px",borderRadius:12,border:`1.5px solid ${pick.target===it.label?C.em:C.line}`,background:pick.target===it.label?C.emL:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,color:C.ink}}>{it.label}</button>
-            ))}
-          </div>
+          <Label>{multi?`${prettyLabel(selRes.label||selRes.id,"예약 대상")} — 무엇을 예약할까요?`:"무엇을 예약할까요?"}</Label>
+          <InstancePicker resource={selRes} selectedLabel={pick.target} onPick={label=>setPick(pp=>({...pp,target:label}))}/>
         </> : (alloc==="quantity" && selRes) ? null : <div style={{fontSize:13,color:C.faint,marginBottom:16}}>예약 대상이 설정되지 않았습니다.</div>)}
 
         {/* 2단계 — Temporal unit에 따라 */}
@@ -924,7 +924,6 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
         {pick.target && unit==="day" && <>
           <Label>날짜를 선택하세요</Label>
           <DatePick pick={pick} setPick={setPick} field="date" taken={alloc==="exclusive"?(d=>taken(pick.target,d)):null}/>
-          {pick.date && priceN>0 && <div style={{fontSize:13,color:C.emD,fontWeight:700,marginTop:8}}>{priceN.toLocaleString()}원</div>}
         </>}
 
         {/* range: 체크인 ~ 체크아웃 */}
@@ -933,14 +932,14 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
           <RangePick pick={pick} setPick={setPick}/>
           {pick.checkIn && pick.checkOut && <div style={{marginTop:8,padding:"10px 12px",background:C.emL,borderRadius:9}}>
             <div style={{fontSize:13,color:C.emD,fontWeight:700}}>{pick.checkIn} → {pick.checkOut} · {nights}박</div>
-            {priceN>0 && <div style={{fontSize:12.5,color:C.emD,marginTop:2}}>1박 {priceN.toLocaleString()}원 × {nights}박 = {(priceN*nights).toLocaleString()}원</div>}
+            {spec&&spec.basePrice!=null && <div style={{fontSize:12.5,color:C.emD,marginTop:2}}>{spec.unitLabel} {formatWon(spec.basePrice)} × {nights}{spec.unitShort}</div>}
           </div>}
         </>}
 
         {/* quantity(수량제) — 수량 입력 */}
         {(pick.target || (alloc==="quantity" && selRes && selRes.instances.length===0)) && alloc==="quantity" && unit==="none" && <>
           <Label>수량을 입력하세요</Label>
-          <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:16}}>
+          <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:16,flexWrap:"wrap"}}>
             <button onClick={()=>setPick(pp=>({...pp,qty:Math.max(1,(pp.qty||1)-1)}))} style={qtyBtn}>−</button>
             <span style={{fontSize:18,fontWeight:700,minWidth:30,textAlign:"center"}}>{pick.qty||1}</span>
             <button onClick={()=>setPick(pp=>({...pp,qty:(pp.qty||1)+1}))} style={qtyBtn}>+</button>
@@ -948,7 +947,26 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
           </div>
         </>}
 
-        <RuleNotes cfg={cfg}/>
+        {/* 요금 조건 입력 (예: 회원 등급) — 규칙이 참조하는 필드만 */}
+        {inputFields.length>0 && <div style={{marginBottom:14}}>
+          {inputFields.map(f=>{
+            const curVal=pick.inputs?.[f.key];
+            const noneSel=curVal===undefined||curVal===""||curVal===null;
+            const isSel=v=>!noneSel&&sameValue(curVal,v);
+            return <div key={f.key} style={{marginBottom:12}}>
+              <Label>{f.label}</Label>
+              <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                <button onClick={()=>setInput(f.key,"")} style={optChip(noneSel)}>선택 안 함</button>
+                {f.values.map((o,i)=>(
+                  <button key={i} onClick={()=>setInput(f.key,o.value)} style={optChip(isSel(o.value))}>{`${o.label}${o.hint?` · ${o.hint}`:""}`}</button>
+                ))}
+              </div>
+            </div>;
+          })}
+        </div>}
+
+        <RuleNotes cfg={cfg} spec={spec}/>
+        {quote && <PriceBreakdown quote={quote} title="요금 안내"/>}
 
         {(()=>{
           // 예약 완료 가능 여부
@@ -965,9 +983,10 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
             else if(unit==="day"){ slotKey=pick.date; when=pick.dateTs||Date.now(); }
             else if(unit==="range"){ slotKey=`${pick.checkIn}~${pick.checkOut}`; when=pick.checkInTs; extra={rangeFrom:pick.checkIn,rangeTo:pick.checkOut,fromTs:pick.checkInTs,toTs:pick.checkOutTs,nights}; }
             else { slotKey=`${pick.qty||1}개`; }
-            const facility=multi?`${selRes.label} · `:"";
-            addBooking({kind:unit,alloc,target:pick.target||selRes?.label,slotKey,facility:selRes?.label,detail:{...pick},when,...extra});
-            setDoneMsg(`${facility}${pick.target||selRes?.label} · ${slotKey} 예약이 확정되었습니다.`);
+            const facility=multi?`${prettyLabel(selRes.label||selRes.id,"예약 대상")} · `:"";
+            const q=quote;
+            addBooking({kind:unit,alloc,target:pick.target||selRes?.label,slotKey,facility:selRes?.label,detail:{...pick},inputs:pick.inputs,when,...extra,quote:q||undefined});
+            setDoneState({msg:`${facility}${prettyLabel(pick.target||selRes?.label||selRes?.id,"예약 대상")} · ${slotKey} 예약이 확정되었습니다.`,quote:q||null});
           };
           return <button disabled={!ready} onClick={confirm} style={{...btnMain,background:!ready?C.lineSoft:C.em,color:!ready?C.faint:"#fff",cursor:ready?"pointer":"default"}}>예약하기</button>;
         })()}
@@ -982,18 +1001,37 @@ function UserScreen({nenv,bookings,addBooking,updateBooking}){
    ══════════════════════════════════════════════ */
 function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
   const cfg=nenv.configuration||{};
+  const spec=nenv.priceSpec||null;
   const active=bookings.filter(b=>b.status!=="취소" && b.kind!=="block");
   const machine = nenv.resources[0]?.states || nenv.relationships[0]?.states || nenv.entities.find(e=>e.states)?.states;
   const nextStates = machine?machine.list:[];
   const [tab,setTab]=useState("bookings");
   const [blockFor,setBlockFor]=useState(null);   // 중지 설정 중인 자원 label
 
+  const isLive=(k)=>{
+    const s=k.toLowerCase();
+    return /cancel|취소/.test(s)
+      || /slotminutes|slotlength|slot_unit/.test(s)
+      || /operating_hours|open|close|start|end|운영|영업|마감|시작|종료/.test(s)
+      || /price|요금|가격|weekend|주말|peak|성수기|vip|discount|할인|surcharge|할증/.test(s);
+  };
+  const liveLabel=(k)=>{
+    const s=k.toLowerCase();
+    if(/cancel|취소/.test(s)) return "취소 안내에 반영";
+    if(/price|요금|가격|weekend|주말|peak|성수기|vip|discount|할인|surcharge|할증/.test(s)) return "요금 계산에 반영";
+    if(/slotminutes|slotlength|slot_unit|operating_hours|open|close|start|end|운영|영업|마감/.test(s)) return "예약 시간표에 반영";
+    return "실시간 반영";
+  };
+
   return <div>
-    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:14}}>
-      <div><div style={{fontSize:12,color:C.muted}}>관리자 화면</div><div style={{fontSize:22,fontWeight:700}}>{nenv.meta.name}</div></div>
-      <div style={{display:"flex",gap:6}}>
+    <div className="admin-head" style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,marginBottom:14,flexWrap:"wrap"}}>
+      <div style={{minWidth:0,flex:"1 1 220px"}}>
+        <div style={{fontSize:12,color:C.muted}}>관리자 화면</div>
+        <div style={{fontSize:22,fontWeight:700,lineHeight:1.25,wordBreak:"keep-all",overflowWrap:"anywhere"}}>{prettyName(nenv.meta.name)}</div>
+      </div>
+      <div className="admin-tabs" style={{display:"flex",gap:6,flexWrap:"wrap",minWidth:0}}>
         {[["bookings",`예약/신청 (${active.length})`],["resources","자원"],["config","설정"]].map(([k,l])=>(
-          <button key={k} onClick={()=>setTab(k)} style={{fontSize:12.5,padding:"7px 13px",borderRadius:99,border:`1px solid ${tab===k?C.ink:C.line}`,background:tab===k?C.ink:"#fff",color:tab===k?"#fff":C.muted,fontWeight:600,cursor:"pointer"}}>{l}</button>
+          <button key={k} onClick={()=>setTab(k)} style={{fontSize:12.5,padding:"7px 13px",borderRadius:99,border:`1px solid ${tab===k?C.ink:C.line}`,background:tab===k?C.ink:"#fff",color:tab===k?"#fff":C.muted,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap"}}>{l}</button>
         ))}
       </div>
     </div>
@@ -1003,19 +1041,30 @@ function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
         ? <div style={{padding:"40px 20px",textAlign:"center",color:C.faint,fontSize:13}}>아직 예약/신청이 없습니다. 사용자 화면에서 예약하면 여기에 실시간으로 나타납니다.</div>
         : bookings.map((b,i)=>{
           const isBlock=b.kind==="block";
-          return <div key={b.id} style={{display:"flex",alignItems:"center",gap:12,padding:"14px 16px",borderBottom:i<bookings.length-1?`1px solid ${C.lineSoft}`:"none",opacity:b.status==="취소"?.5:1,background:isBlock?C.amberL:"transparent"}}>
-            <div style={{fontFamily:MONO,fontSize:11,color:C.faint,minWidth:44}}>{b.id}</div>
-            <div style={{flex:1}}>
-              <div style={{fontSize:14,fontWeight:600}}>{isBlock?`🚧 ${b.target} 사용 중지`:b.target}{!isBlock&&b.slotKey?` · ${b.slotKey}`:""}{isBlock?` · ${b.blockFrom}~${b.blockTo}`:""}</div>
-              <div style={{fontSize:11.5,color:C.faint}}>{isBlock?(b.note||"관리자 차단"):new Date(b.createdAt).toLocaleString("ko-KR",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}</div>
+          const inputs=isBlock?[]:bookingInputLines(b);
+          const q=b.quote;
+          const targetTxt=isBlock
+            ? `🚧 ${prettyLabel(b.target,"자원")} 사용 중지 · ${b.blockFrom}~${b.blockTo}`
+            : `${prettyLabel(b.target,"예약 대상")}${b.slotKey?` · ${b.slotKey}`:""}`;
+          const statusTxt=isBlock?(b.status==="취소"?"해제됨":"중지"):(b.status==="취소"?"취소":prettyState(b.status));
+          return <div key={b.id} className="booking-row" style={{display:"flex",alignItems:"flex-start",gap:10,flexWrap:"wrap",padding:"14px 14px",borderBottom:i<bookings.length-1?`1px solid ${C.lineSoft}`:"none",opacity:b.status==="취소"?.5:1,background:isBlock?C.amberL:"transparent"}}>
+            <div style={{fontFamily:MONO,fontSize:11,color:C.faint,minWidth:40,paddingTop:2}}>{b.id}</div>
+            <div style={{flex:"1 1 170px",minWidth:0}}>
+              <div style={{fontSize:14,fontWeight:600,overflowWrap:"anywhere"}}>{targetTxt}</div>
+              {!isBlock && q && <div style={{fontSize:12.5,color:C.emD,fontWeight:700,marginTop:3}}>결제 금액 {formatWon(q.finalAmount)}</div>}
+              {!isBlock && q?.steps?.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:1,overflowWrap:"anywhere"}}>{breakdownText(q)}</div>}
+              {!isBlock && inputs.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:2,overflowWrap:"anywhere"}}>{inputs.join(" · ")}</div>}
+              <div style={{fontSize:11.5,color:C.faint,marginTop:2,overflowWrap:"anywhere"}}>{isBlock?(b.note||"관리자 차단"):new Date(b.createdAt).toLocaleString("ko-KR",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}</div>
             </div>
-            <span style={{fontSize:11,fontWeight:700,padding:"3px 9px",borderRadius:99,background:b.status==="취소"?C.warnL:isBlock?C.amber+"22":C.emL,color:b.status==="취소"?C.warn:isBlock?C.amber:C.emD}}>{isBlock?"중지":b.status}</span>
-            {b.status!=="취소" && <div style={{display:"flex",gap:5}}>
-              {!isBlock && nextStates.filter(s=>s!==b.status).slice(0,2).map(s=>(
-                <button key={s} onClick={()=>updateBooking(b.id,{status:s})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.line}`,background:"#fff",color:C.muted,cursor:"pointer"}}>{s}</button>
-              ))}
-              <button onClick={()=>updateBooking(b.id,{status:"취소"})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.warn}44`,background:"#fff",color:C.warn,cursor:"pointer"}}>{isBlock?"중지 해제":"취소"}</button>
-            </div>}
+            <div style={{display:"flex",alignItems:"center",gap:6,marginLeft:"auto",flexWrap:"wrap",maxWidth:"100%"}}>
+              <span style={{fontSize:11,fontWeight:700,padding:"3px 9px",borderRadius:99,background:b.status==="취소"?C.warnL:isBlock?C.amber+"22":C.emL,color:b.status==="취소"?C.warn:isBlock?C.amber:C.emD,whiteSpace:"nowrap"}}>{statusTxt}</span>
+              {b.status!=="취소" && <div className="booking-actions" style={{display:"flex",gap:5,flexWrap:"wrap",justifyContent:"flex-end"}}>
+                {!isBlock && nextStates.filter(s=>s!==b.status).slice(0,2).map(s=>(
+                  <button key={s} onClick={()=>updateBooking(b.id,{status:s})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.line}`,background:"#fff",color:C.muted,cursor:"pointer",whiteSpace:"nowrap"}}>{prettyState(s)}</button>
+                ))}
+                <button onClick={()=>updateBooking(b.id,{status:"취소"})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.warn}44`,background:"#fff",color:C.warn,cursor:"pointer",whiteSpace:"nowrap"}}>{isBlock?"중지 해제":"취소"}</button>
+              </div>}
+            </div>
           </div>;
         })}
     </div>}
@@ -1023,17 +1072,13 @@ function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
     {tab==="resources" && <div style={{display:"flex",flexDirection:"column",gap:10}}>
       {nenv.resources.length===0 && <div style={{fontSize:13,color:C.faint,padding:20,textAlign:"center",background:C.panel,borderRadius:14,border:`1px solid ${C.line}`}}>이 업무에는 예약 자원이 없습니다 (승인·신청형).</div>}
       {nenv.resources.map(r=>(
-        <div key={r.id} style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:16}}>
-          <div style={{fontSize:15,fontWeight:700,marginBottom:8}}>{r.label} <span style={{fontSize:12,fontWeight:400,color:C.faint}}>· {r.unit==="slot"?"시간 단위":r.unit==="range"?"기간 단위":r.unit==="day"?"하루 단위":"수량"} {r.alloc==="quantity"?`· 수량제(${r.capacity??"?"}개)`:"· 독점"} 점유</span></div>
-          <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:12}}>
-            {r.instances.length>0?r.instances.map(it=>{
-              const blocked=bookings.some(b=>b.kind==="block"&&b.status!=="취소"&&b.target===it.label);
-              return <span key={it.id} style={{fontSize:12.5,padding:"4px 10px",borderRadius:8,background:blocked?C.amberL:C.lineSoft,color:blocked?C.amber:C.ink,display:"inline-flex",alignItems:"center",gap:5}}>
-                {blocked&&"🚧 "}{it.label}
-                <button onClick={()=>setBlockFor(blockFor===it.label?null:it.label)} style={{fontSize:10.5,padding:"1px 6px",borderRadius:6,border:"none",background:"#fff",color:C.muted,cursor:"pointer"}}>중지</button>
-              </span>;
-            }):<span style={{fontSize:12.5,color:C.faint}}>{r.capacity!=null?`재고 ${r.capacity}개`:"등록된 대상 없음"}</span>}
+        <div key={r.id} style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:16,minWidth:0}}>
+          <div style={{fontSize:15,fontWeight:700,marginBottom:8,lineHeight:1.4,wordBreak:"keep-all",overflowWrap:"anywhere"}}>
+            {prettyLabel(r.label||r.id,"예약 대상")} <span style={{fontSize:12,fontWeight:400,color:C.faint}}>· {r.unit==="slot"?"시간 단위":r.unit==="range"?"기간 단위":r.unit==="day"?"하루 단위":"수량"} {r.alloc==="quantity"?`· 수량제(${r.capacity??"?"}개)`:"· 독점"} 점유{r.instances.length>0?` · 총 ${r.instances.length}개`:""}{r.patternInfo?` (${r.patternInfo.text})`:""}</span>
           </div>
+          {r.instances.length>0
+            ? <AdminInstanceList resource={r} bookings={bookings} blockFor={blockFor} setBlockFor={setBlockFor}/>
+            : <span style={{fontSize:12.5,color:C.faint}}>{r.capacity!=null?`재고 ${r.capacity}개`:"등록된 대상 없음"}</span>}
           {blockFor && r.instances.some(it=>it.label===blockFor) &&
             <BlockForm target={blockFor} bookings={bookings} onCancel={()=>setBlockFor(null)}
               onConfirm={(from,to,note)=>{ addBooking({kind:"block",target:blockFor,blockFrom:from,blockTo:to,note}); setBlockFor(null); }}/>}
@@ -1042,45 +1087,32 @@ function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
     </div>}
 
     {tab==="config" && (()=>{
-      // 사용자 화면이 실제로 소비하는 key만 '실시간 반영'. 코드의 소비 지점과 정확히 일치시킴.
-      const isLive=(k)=>{
-        const s=k.toLowerCase();
-        return /cancel|취소/.test(s)              // 취소 정책 → 내 예약 취소 안내
-          || /slotminutes|slotlength|slot_unit|slot_unit_minutes/.test(s)  // 슬롯 간격 → 시간표
-          || /(open|close|start|end|begin|finish|운영|영업|마감|시작|종료).*(hour|time|시간)?|operating_hours/.test(s)  // 운영시간 → 시간표 범위
-          || /price|pricepernight|요금|가격/.test(s) // 가격 → 1박 N원
-          || /discount|할인/.test(s);             // 할인 → 안내 문구
-      };
-      const liveLabel=(k)=>{
-        const s=k.toLowerCase();
-        if(/cancel|취소/.test(s)) return "취소 안내에 반영";
-        if(/slotminutes|slotlength|slot_unit/.test(s)) return "예약 시간표에 반영";
-        if(/operating_hours|open|close|start|end|운영|영업|마감/.test(s)) return "예약 시간표에 반영";
-        if(/price|요금|가격/.test(s)) return "예약 금액에 반영";
-        if(/discount|할인/.test(s)) return "할인 안내에 반영";
-        return "실시간 반영";
-      };
       const keys=Object.entries(cfg);
       const liveCount=keys.filter(([k])=>isLive(k)).length;
+      const specSum=priceSpecSummary(spec);
       return <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:"6px 18px"}}>
+        {specSum && <div style={{marginTop:12,marginBottom:2,padding:"10px 12px",background:C.emL,borderRadius:10,fontSize:12.5,color:C.emD,fontWeight:700,lineHeight:1.6}}>요금 구성: {specSum}</div>}
         {keys.length===0?<div style={{padding:20,textAlign:"center",color:C.faint,fontSize:13}}>설정 항목이 없습니다.</div>
         :keys.map(([k,v],i)=>{
           const live=isLive(k);
-          return <div key={i} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,padding:"11px 0",borderBottom:i<keys.length-1?`1px solid ${C.lineSoft}`:"none"}}>
-            <div style={{flex:1,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-              <span style={{fontSize:13.5,color:C.muted}}>{k}</span>
+          const label=configLabel(k)||`설정 항목 ${i+1}`;
+          const hint=configValueHint(k,v,spec);
+          return <div key={i} className="cfg-row" style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,padding:"11px 0",borderBottom:i<keys.length-1?`1px solid ${C.lineSoft}`:"none",flexWrap:"wrap"}}>
+            <div style={{flex:"1 1 180px",minWidth:0,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+              <span style={{fontSize:13.5,color:C.ink,fontWeight:600,overflowWrap:"anywhere"}}>{label}</span>
               {live
                 ? <span style={{fontSize:10.5,fontWeight:700,color:C.emD,background:C.emL,padding:"1px 8px",borderRadius:99}}>● {liveLabel(k)}</span>
                 : <span style={{fontSize:10.5,fontWeight:600,color:C.faint,background:C.lineSoft,padding:"1px 8px",borderRadius:99}}>참고용</span>}
+              {hint && <span style={{fontSize:11.5,color:C.muted}}>{hint}</span>}
             </div>
             {Array.isArray(v)||typeof v==="object"
-              ? <span style={{fontSize:13,fontWeight:600,color:C.faint}}>{Array.isArray(v)?v.join(", "):Object.values(v).join(", ")}</span>
-              : <input defaultValue={String(v)} onBlur={e=>{const nv=e.target.value; updateConfig(k, /^-?\d+(\.\d+)?$/.test(nv)?+nv:nv);}} style={{fontSize:13.5,fontWeight:600,textAlign:"right",width:140,padding:"5px 9px",borderRadius:7,border:`1px solid ${live?C.em:C.line}`,background:"#fff"}}/>}
+              ? <span style={{fontSize:13,fontWeight:600,color:C.faint,overflowWrap:"anywhere",minWidth:0}}>{Array.isArray(v)?v.map(prettyValue).join(", "):Object.values(v).map(prettyValue).join(", ")}</span>
+              : <input key={`${k}-${String(v)}`} defaultValue={String(v)} onBlur={e=>{const nv=e.target.value.trim(); updateConfig(k, /^-?\d+(\.\d+)?$/.test(nv)?+nv:nv);}} className="cfg-input" style={{fontSize:13.5,fontWeight:600,textAlign:"right",padding:"5px 9px",borderRadius:7,border:`1px solid ${live?C.em:C.line}`,background:"#fff"}}/>}
           </div>;
         })}
         <div style={{fontSize:11,color:C.faint,padding:"11px 0 4px",lineHeight:1.55}}>
-          <b style={{color:C.emD}}>● 반영</b> 표시된 값은 바꾸면 <b style={{color:C.muted}}>사용자 화면에 즉시 적용</b>됩니다 (지금 {liveCount}개).
-          {" "}<b style={{color:C.faint}}>참고용</b>은 기록·정책 관리용으로, 아직 사용자 화면에 연결되지 않았습니다.
+          <b style={{color:C.emD}}>● 반영</b> 표시된 값은 바꾸면 <b style={{color:C.muted}}>사용자 화면과 요금 계산에 즉시 적용</b>됩니다 (지금 {liveCount}개).{" "}
+          <b style={{color:C.faint}}>참고용</b>은 기록·정책 관리용으로, 아직 사용자 화면에 연결되지 않았습니다.
         </div>
       </div>;
     })()}
@@ -1130,10 +1162,11 @@ function ScreenFrame({title,sub,children,view,setView,mineCount}){
     <div style={{padding:"12px 18px",background:C.bg,borderTop:`1px solid ${C.line}`,fontSize:11,color:C.faint,textAlign:"center"}}>방금 만든 환경 설계로 자동 생성된 화면입니다.</div>
   </div>;
 }
-function Success({msg,onMore,onMine}){
+function Success({msg,onMore,onMine,quote}){
   return <div style={{textAlign:"center",padding:"30px 10px"}}>
     <div style={{fontSize:40,marginBottom:12}}>✅</div>
-    <div style={{fontSize:15,fontWeight:700,marginBottom:6}}>{msg}</div>
+    <div style={{fontSize:15,fontWeight:700,marginBottom:6,overflowWrap:"anywhere"}}>{msg}</div>
+    {quote && <div style={{textAlign:"left",marginBottom:16}}><PriceBreakdown quote={quote} title="결제 금액 안내"/></div>}
     <div style={{fontSize:12.5,color:C.faint,marginBottom:18}}>'내 예약'에서 확인·취소할 수 있어요.</div>
     <div style={{display:"flex",gap:8,justifyContent:"center"}}>
       <button onClick={onMore} style={{fontSize:13,padding:"9px 18px",borderRadius:9,border:`1px solid ${C.line}`,background:"#fff",color:C.muted,fontWeight:600,cursor:"pointer"}}>새로 예약</button>
@@ -1193,30 +1226,119 @@ function RangePick({pick,setPick}){
 }
 function ApprovalForm({nenv,pick,setPick}){
   const ent=nenv.entities[0]||nenv.relationships[0];
-  const fields=ent?ent.fields.filter(f=>!/^id$/i.test(f.key)):[{key:"content",label:"신청 내용"}];
+  const rawFields=(ent?ent.fields:[]).filter(f=>!/^id$/i.test(f.key)&&!RAW_TYPES.has(String(f.key).toLowerCase())&&fieldLabel(f));
+  const fields=rawFields.length?rawFields:[{key:"content",label:"신청 내용"}];
   return <div style={{marginBottom:8}}>
     {fields.map((f,i)=>(
       <div key={i} style={{marginBottom:13}}>
-        <Label>{fieldLabel(f.key)}</Label>
-        <input value={pick[f.key]||""} onChange={e=>setPick(p=>({...p,[f.key]:e.target.value}))} placeholder={`${fieldLabel(f.key)} 입력`} style={{width:"100%",padding:"11px 13px",borderRadius:10,border:`1px solid ${C.line}`,fontSize:14,background:"#fff"}}/>
+        <Label>{fieldLabel(f)}</Label>
+        <input value={pick[f.key]||""} onChange={e=>setPick(p=>({...p,[f.key]:e.target.value}))} placeholder={`${fieldLabel(f)} 입력`} style={{width:"100%",padding:"11px 13px",borderRadius:10,border:`1px solid ${C.line}`,fontSize:14,background:"#fff"}}/>
       </div>
     ))}
   </div>;
 }
-function fieldLabel(f){
-  const s=typeof f==="string"?f:(f&&(f.name||f.id))||"항목";
-  const M={name:"이름",dept:"부서",department:"부서",reason:"사유",days:"일수",duration_days:"일수",start_date:"시작일",end_date:"종료일",startDate:"시작일",endDate:"종료일",annualLeaveRemaining:"연차 잔여",annual_leave_remaining:"연차 잔여",grade:"등급",visitType:"초진/재진",visit_type:"초진/재진",leave_type:"휴가 종류",qty:"수량"};
-  return M[s]||s;
-}
-function RuleNotes({cfg}){
-  const notes=[];
-  Object.keys(cfg||{}).forEach(k=>{
-    if(/cancel|취소/i.test(k)) notes.push(`취소는 예약 ${cfg[k]}${/day|일/i.test(k)?"일":"시간"} 전까지 가능합니다.`);
-    if(/discount|할인/i.test(k)) notes.push(`일부 조건에서 ${cfg[k]}% 할인이 적용됩니다.`);
-  });
+function RuleNotes({cfg,spec}){
+  const notes=ruleNoteLines(cfg,spec);
   if(notes.length===0) return null;
   return <div style={{marginTop:14,padding:"11px 13px",background:C.blueL,borderRadius:10}}>
     {notes.map((n,i)=><div key={i} style={{fontSize:12,color:C.blue,lineHeight:1.6}}>· {n}</div>)}
+  </div>;
+}
+function optChip(active){
+  return {fontSize:12.5,padding:"8px 13px",borderRadius:99,border:`1.5px solid ${active?C.em:C.line}`,background:active?C.emL:"#fff",color:active?C.emD:C.ink,fontWeight:active?700:600,cursor:"pointer"};
+}
+function PriceBreakdown({quote,title,compact}){
+  if(!quote) return null;
+  const b=quote.base;
+  return <div style={{background:compact?C.emL:C.panel,border:`1px solid ${compact?C.em+"33":C.line}`,borderRadius:12,padding:"12px 14px",marginTop:12,textAlign:"left"}}>
+    <div style={{fontSize:12.5,fontWeight:700,color:C.emD,marginBottom:6}}>{title||"요금 안내"}</div>
+    <div style={{display:"flex",justifyContent:"space-between",gap:10,fontSize:12.5,color:C.ink,padding:"2px 0"}}>
+      <span style={{minWidth:0,overflowWrap:"anywhere"}}>{b.unitLabel} {formatWon(b.perUnit)}{b.units!==1?` × ${b.units}${b.unitShort}`:""}</span>
+      <span style={{fontWeight:600,whiteSpace:"nowrap"}}>{formatWon(b.amount)}</span>
+    </div>
+    {quote.steps.map((s,i)=>(
+      <div key={i} style={{display:"flex",justifyContent:"space-between",gap:10,fontSize:12.5,padding:"2px 0",color:s.kind==="discount"?C.emD:C.amber}}>
+        <span style={{minWidth:0,overflowWrap:"anywhere"}}>{s.label}{s.reason?<span style={{color:C.faint,fontSize:11.5}}> · {s.reason}</span>:null}</span>
+        <span style={{fontWeight:600,whiteSpace:"nowrap"}}>{s.kind==="discount"?"−":"+"}{formatWon(s.amount)}</span>
+      </div>
+    ))}
+    <div style={{display:"flex",justifyContent:"space-between",gap:10,marginTop:6,paddingTop:6,borderTop:`1px dashed ${C.line}`,fontSize:13.5,fontWeight:700}}>
+      <span>최종 결제 금액</span><span style={{color:C.emD,whiteSpace:"nowrap"}}>{formatWon(quote.finalAmount)}</span>
+    </div>
+    {quote.steps.length===0 && quote.hasModifiers && quote.notes.length===0 && <div style={{fontSize:11.5,color:C.muted,marginTop:5}}>적용된 할인·할증이 없어 요금 변동이 없어요.</div>}
+    {quote.notes.length>0 && <div style={{marginTop:7,paddingTop:6,borderTop:`1px solid ${C.lineSoft}`}}>
+      {quote.notes.map((n,i)=><div key={i} style={{fontSize:11.5,color:C.muted,lineHeight:1.55}}>· {n.text}</div>)}
+    </div>}
+  </div>;
+}
+function useInstanceFilter(resource){
+  const insts=useMemo(()=>resource?.instances||[],[resource]);
+  const floors=useMemo(()=>[...new Set(insts.map(i=>i.floor).filter(v=>v!=null))].sort((a,b)=>a-b),[insts]);
+  const [floor,setFloor]=useState("all");
+  const [q,setQ]=useState("");
+  const filtered=useMemo(()=>{
+    const ql=q.trim().toLowerCase();
+    return insts.filter(it=>{
+      if(floor!=="all" && it.floor!==floor) return false;
+      if(!ql) return true;
+      if(String(it.label).toLowerCase().includes(ql)) return true;
+      const m=ql.match(/^(\d+)\s*층?$/);
+      return m ? Number(m[1])===it.floor : false;
+    });
+  },[insts,floor,q]);
+  return {insts,floors,floor,setFloor,q,setQ,filtered};
+}
+function InstanceFilterBar({resource,f}){
+  const total=f.insts.length;
+  const pi=resource.patternInfo;
+  const activeText=f.q.trim()?` · 검색 결과 ${f.filtered.length}개`:(f.floor!=="all"?` · ${f.floor}층 ${f.filtered.length}개`:"");
+  return <>
+    <div style={{fontSize:12,color:C.muted,marginBottom:8}}>전체 {total}개{pi?` · ${pi.text}`:""}{activeText}</div>
+    {f.floors.length>0 && <div style={{display:"flex",gap:6,overflowX:"auto",paddingBottom:6,marginBottom:8,maxWidth:"100%"}}>
+      <button onClick={()=>f.setFloor("all")} style={{...optChip(f.floor==="all"),whiteSpace:"nowrap",padding:"6px 11px",fontSize:12}}>전체</button>
+      {f.floors.map(fl=>(
+        <button key={fl} onClick={()=>f.setFloor(fl)} style={{...optChip(f.floor===fl),whiteSpace:"nowrap",padding:"6px 11px",fontSize:12}}>{fl}층</button>
+      ))}
+    </div>}
+    {total>30 && <input value={f.q} onChange={e=>f.setQ(e.target.value)} placeholder="번호·층 검색 (예: 12층)" aria-label="대상 검색" style={{width:"100%",padding:"9px 11px",borderRadius:9,border:`1px solid ${C.line}`,fontSize:13,marginBottom:8,background:"#fff"}}/>}
+  </>;
+}
+function InstancePicker({resource,selectedLabel,onPick}){
+  const f=useInstanceFilter(resource);
+  const big=f.insts.length>12;
+  if(!big) return <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:18}}>
+    {f.insts.map(it=>{
+      const sel=selectedLabel===it.label;
+      return <button key={it.id} onClick={()=>onPick(it.label)} style={{textAlign:"left",padding:"13px 15px",borderRadius:12,border:`1.5px solid ${sel?C.em:C.line}`,background:sel?C.emL:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,color:C.ink,overflowWrap:"anywhere"}}>{prettyLabel(it.label,"대상")}</button>;
+    })}
+  </div>;
+  return <div style={{marginBottom:18}}>
+    <InstanceFilterBar resource={resource} f={f}/>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(118px,1fr))",gap:7,maxHeight:260,overflowY:"auto",padding:5,border:`1px solid ${C.line}`,borderRadius:10,background:C.bg}}>
+      {f.filtered.map(it=>{
+        const sel=selectedLabel===it.label;
+        return <button key={it.id} onClick={()=>onPick(it.label)} style={{textAlign:"left",padding:"9px 10px",borderRadius:9,border:`1.5px solid ${sel?C.em:C.line}`,background:sel?C.emL:"#fff",cursor:"pointer",fontSize:12.5,fontWeight:sel?700:600,color:C.ink,overflowWrap:"anywhere"}}>{prettyLabel(it.label,"대상")}</button>;
+      })}
+    </div>
+    {f.filtered.length===0 && <div style={{fontSize:12.5,color:C.faint,padding:"12px 0"}}>조건에 맞는 대상이 없습니다.</div>}
+    {selectedLabel && <div style={{fontSize:12,color:C.emD,fontWeight:700,marginTop:8,overflowWrap:"anywhere"}}>선택: {prettyLabel(selectedLabel,"대상")}</div>}
+  </div>;
+}
+function AdminInstanceList({resource,bookings,blockFor,setBlockFor}){
+  const f=useInstanceFilter(resource);
+  const big=f.insts.length>12;
+  const chip=it=>{
+    const blocked=bookings.some(b=>b.kind==="block"&&b.status!=="취소"&&b.target===it.label);
+    return <span key={it.id} style={{fontSize:12.5,padding:"4px 10px",borderRadius:8,background:blocked?C.amberL:C.lineSoft,color:blocked?C.amber:C.ink,display:"inline-flex",alignItems:"center",gap:5,maxWidth:"100%"}}>
+      {blocked&&"🚧 "}<span style={{overflowWrap:"anywhere"}}>{prettyLabel(it.label,"대상")}</span>
+      <button onClick={()=>setBlockFor(blockFor===it.label?null:it.label)} style={{fontSize:10.5,padding:"1px 6px",borderRadius:6,border:"none",background:"#fff",color:C.muted,cursor:"pointer",whiteSpace:"nowrap"}}>중지</button>
+    </span>;
+  };
+  if(!big) return <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:12}}>{f.insts.map(chip)}</div>;
+  return <div style={{marginBottom:12}}>
+    <InstanceFilterBar resource={resource} f={f}/>
+    <div style={{display:"flex",flexWrap:"wrap",gap:6,maxHeight:240,overflowY:"auto",padding:6,border:`1px solid ${C.line}`,borderRadius:10,background:C.bg}}>{f.filtered.map(chip)}</div>
+    {f.filtered.length===0 && <div style={{fontSize:12.5,color:C.faint,padding:"10px 0"}}>조건에 맞는 대상이 없습니다.</div>}
   </div>;
 }
 function SpinV(){return <span style={{display:"inline-block",width:11,height:11,border:`2px solid ${C.aiL}`,borderTopColor:C.ai,borderRadius:"50%",animation:"spin .6s linear infinite",verticalAlign:"middle",marginRight:5}}/>;}
