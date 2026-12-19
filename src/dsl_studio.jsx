@@ -6,6 +6,10 @@ import {
   configLabel, configValueHint, bookingInputLines,
   encodeState, decodeState, sameValue, objectParticle,
 } from "./env_engine.js";
+import {
+  STORES_KEY, createStoreRepository, normalizeStoreCode, storeCodeError, isValidStoreCode,
+  generateStoreCode, pinError,
+} from "./store_repository.js";
 
 const C = {
   bg:"#F4F5F2", panel:"#FFFFFF", ink:"#1A1B18", muted:"#6E6F68", faint:"#9B9C94",
@@ -18,6 +22,84 @@ const C = {
 };
 const KR="'Pretendard','Apple SD Gothic Neo','Malgun Gothic',system-ui,sans-serif";
 const MONO="ui-monospace,'SF Mono',Menlo,monospace";
+
+// 가맹점 저장소: VITE_STORE_API_BASE 가 있으면 원격 API, 없으면 localStorage 멀티테넌트 저장소
+const STORE_API_BASE = import.meta.env.VITE_STORE_API_BASE || "";
+
+const GLOBAL_CSS = `*{box-sizing:border-box}button,textarea,input{font-family:${KR}}
+  textarea:focus{outline:none;border-color:${C.ink}}
+  .fade{animation:fade .3s ease both}@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @media(prefers-reduced-motion:reduce){.fade{animation:none}}
+  .gen:hover:not(:disabled){background:${C.emD}}
+  .col::-webkit-scrollbar{width:8px}.col::-webkit-scrollbar-thumb{background:${C.line};border-radius:4px}
+  .es-wrap{max-width:1180px;margin:0 auto;padding:18px 20px 50px}
+  .es-nav{background:${C.nav};color:#fff;padding:12px 20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .es-nav-tabs{display:flex;gap:4px;margin-left:12px;flex-wrap:wrap;min-width:0}
+  .es-tool-btn{font-size:12px;padding:7px 12px;border-radius:9px;border:1px solid ${C.line};background:#fff;color:${C.ink};font-weight:600;cursor:pointer;white-space:nowrap}
+  .es-tool-btn:hover{border-color:${C.em};color:${C.emD}}
+  .cfg-input{width:140px}
+  .store-badge{font-family:${MONO};font-size:11px;padding:3px 9px;border-radius:99px;background:#2A2C29;color:#D8D9D2;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+  @media(max-width:640px){
+    .es-nav{padding:10px 12px}
+    .es-nav-tabs{margin-left:0;width:100%}
+    .es-wrap{padding:12px 12px 40px}
+    .admin-head{flex-direction:column;align-items:stretch!important}
+    .admin-head>div:first-child{flex:0 0 auto!important}
+    .admin-tabs{width:100%}
+    .admin-tabs button{flex:1 1 auto}
+    .booking-actions{width:100%;justify-content:flex-end}
+    .cfg-input{width:120px!important;max-width:48vw}
+    .adv-grid{grid-template-columns:1fr!important}
+    .store-link-row{flex-direction:column;align-items:stretch!important}
+    .store-link-row input{width:100%!important}
+  }`;
+
+// ?store={code}[&role=admin] — 가맹점(멀티테넌트) 모드
+function readStoreParams(){
+  try{
+    if(typeof window==="undefined") return null;
+    const p=new URLSearchParams(window.location.search||"");
+    const raw=p.get("store");
+    if(!raw) return null;
+    return { code: normalizeStoreCode(raw), role: p.get("role")==="admin" ? "admin" : "guest" };
+  }catch(_){ return null; }
+}
+
+function buildStoreLinks(code){
+  const base=(typeof window!=="undefined" ? window.location.origin+window.location.pathname : "");
+  const q=`?store=${encodeURIComponent(code)}`;
+  return { guest: base+q, admin: base+q+"&role=admin" };
+}
+
+async function copyText(text){
+  try{
+    if(typeof navigator!=="undefined" && navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(text); return true;
+    }
+  }catch(_){}
+  try{
+    const ta=document.createElement("textarea");
+    ta.value=String(text); ta.setAttribute("readonly","");
+    ta.style.position="fixed"; ta.style.top="-1000px"; ta.style.opacity="0";
+    document.body.appendChild(ta); ta.select();
+    const ok=document.execCommand("copy"); ta.remove(); return !!ok;
+  }catch(_){ return false; }
+}
+
+// 가맹점에 저장된 환경 설계(YAML) + 요금 설정(cfgOverride)을 정규화된 환경으로 만든다.
+function parseStoreEnv(store){
+  try{
+    const model=parseYaml((store && store.state && store.state.yaml) || "");
+    const env=model && model.environment ? model.environment : null;
+    if(!env) return null;
+    const nenv0=normalizeEnv(env);
+    if(!nenv0) return null;
+    return repriceEnv(applyPricing(nenv0), (store.state && store.state.cfgOverride) || {});
+  }catch(_){ return null; }
+}
+
+const inputStyle={width:"100%",padding:"11px 13px",borderRadius:10,border:`1px solid ${C.line}`,fontSize:14,background:"#fff",color:C.ink};
 
 const EXAMPLES={
   "병원":"이비인후과 예약. 의사는 김민서, 이준호 두 명. 진료는 30분 단위, 초진은 60분. 환자 정보로 이름과 초진/재진 여부를 받는다. 예약은 접수 후 진료, 완료 순서로 흐른다. 진료 24시간 전까지 취소 가능.",
@@ -349,6 +431,15 @@ function readBoot(){
 
 export default function App(){
   const boot=useMemo(()=>readBoot(),[]);
+  const storeParam=useMemo(()=>readStoreParams(),[]);
+  const repo=useMemo(()=>createStoreRepository({apiBase: STORE_API_BASE}),[]);
+  // ?store={code}&role=admin|guest 이면 스튜디오 설계 UI를 숨기고 가맹점 전용 화면만 보여준다.
+  if(storeParam) return <StoreApp code={storeParam.code} role={storeParam.role} repo={repo}/>;
+  return <StudioApp boot={boot} repo={repo} storeCtx={null}/>;
+}
+
+function StudioApp({ boot, repo, storeCtx }){
+  const ext = storeCtx || null;
   const [text,setText]=useState(()=> (boot&&typeof boot.text==="string") ? boot.text : EXAMPLES["병원"]);
   const [yaml,setYaml]=useState(()=> (boot&&typeof boot.yaml==="string") ? boot.yaml : "");
   const [busy,setBusy]=useState(false);const [err,setErr]=useState("");
@@ -356,19 +447,34 @@ export default function App(){
   const [filling,setFilling]=useState(null);   // DSL 반영 중인 항목
   const [reco,setReco]=useState(null);         // AI 추천 받는 중인 항목
   const [drafts,setDrafts]=useState(()=> (boot?.drafts&&typeof boot.drafts==="object") ? boot.drafts : {});        // {label: 사용자가 편집 중인 추천안 텍스트}
-  const [screen,setScreen]=useState(()=> ["design","user","admin"].includes(boot?.screen) ? boot.screen : "design");      // design | user | admin
-  const [bookings,setBookings]=useState(()=>Array.isArray(boot?.bookings)?boot.bookings:[]);          // Runtime Store — 실제 예약/신청 건
-  const [cfgOverride,setCfgOverride]=useState(()=> (boot?.cfgOverride&&typeof boot.cfgOverride==="object") ? boot.cfgOverride : {});    // 관리자가 수정한 Configuration 값
+  const [localScreen,setLocalScreen]=useState(()=> ["design","user","admin"].includes(boot?.screen) ? boot.screen : "design");      // design | user | admin
+  const [localBookings,setLocalBookings]=useState(()=>Array.isArray(boot?.bookings)?boot.bookings:[]);          // Runtime Store — 실제 예약/신청 건
+  const [localCfgOverride,setLocalCfgOverride]=useState(()=> (boot?.cfgOverride&&typeof boot.cfgOverride==="object") ? boot.cfgOverride : {});    // 관리자가 수정한 Configuration 값
   const [advanced,setAdvanced]=useState(()=>boot?.advanced===true);
   const [pick,setPick]=useState(()=> (boot?.pick&&typeof boot.pick==="object") ? boot.pick : {});   // 사용자 화면에서 채운 입력값(새로고침에도 유지)
   const [userView,setUserView]=useState(()=> boot?.userView==="mine" ? "mine" : "book");
   const [notice,setNotice]=useState(()=> boot?.__fromShare ? "공유 링크에서 불러왔어요." : "");
   const [shareUrl,setShareUrl]=useState("");
   const [savedAt,setSavedAt]=useState("");
+  // 가맹점 모드(점주 관리자 링크에서 설계 수정)에서는 StoreApp이 예약·설정·화면을 소유한다.
+  const screen = ext ? ext.screen : localScreen;
+  const setScreen = ext ? ext.setScreen : setLocalScreen;
+  const bookings = ext ? ext.bookings : localBookings;
+  const cfgOverride = ext ? ext.cfgOverride : localCfgOverride;
+  // ── 가맹점 개설 UI 상태 ──
+  const [storePanel,setStorePanel]=useState(false);        // 가맹점 패널(모달) 열림
+  const [storePanelMsg,setStorePanelMsg]=useState("");
+  const [activeStore,setActiveStore]=useState(null);       // {code,name,pin} — 현재 이 설계로 개설/불러온 가맹점
+  const [storeSavedAt,setStoreSavedAt]=useState("");
+  const lastSavedRef=useRef("");
+  const extSkipRef=useRef(true);
 
-  function addBooking(b){ setBookings(list=>[...list,{...b,id:(b.kind==="block"?"B":"R")+String(1001+list.length),createdAt:Date.now(),status:b.status||"확정"}]); }
-  function updateBooking(id,patch){ setBookings(list=>list.map(b=>b.id===id?{...b,...patch}:b)); }
-  function updateConfig(key,val){ setCfgOverride(o=>({...o,[key]:val})); }
+  function addBooking(b){
+    if(ext) return ext.addBooking(b);
+    setLocalBookings(list=>[...list,{...b,id:(b.kind==="block"?"B":"R")+String(1001+list.length),createdAt:Date.now(),status:b.status||"확정"}]);
+  }
+  function updateBooking(id,patch){ if(ext) return ext.updateBooking(id,patch); setLocalBookings(list=>list.map(b=>b.id===id?{...b,...patch}:b)); }
+  function updateConfig(key,val){ if(ext) return ext.updateConfig(key,val); setLocalCfgOverride(o=>({...o,[key]:val})); }
 
   const model=useMemo(()=>{try{return yaml?parseYaml(yaml):null;}catch(e){return null;}},[yaml]);
   const env=model?.environment||null;
@@ -382,14 +488,42 @@ export default function App(){
   // 복원한 화면이 user/admin인데 환경 스펙이 비어 있으면 설계 화면으로 돌린다.
   useEffect(()=>{ if(screen!=="design" && !nenv) setScreen("design"); },[screen,nenv]);
 
-  // ── 자동 저장(localStorage) ──
+  // 가맹점 모드(점주가 설계 수정)에서 최신 ext 콜백을 참조하기 위한 ref
+  const extRef=useRef(ext); extRef.current=ext;
+
+  // ── 자동 저장(localStorage) ── 가맹점 모드(ext)에서는 StoreApp이 가맹점 저장소에 저장한다.
   useEffect(()=>{
+    if(extRef.current) return;
     try{
-      const st={v:2,text,yaml,screen,bookings,cfgOverride,suggestions,drafts,advanced,pick,userView};
+      const st={v:2,text,yaml,screen:localScreen,bookings:localBookings,cfgOverride:localCfgOverride,suggestions,drafts,advanced,pick,userView};
       window.localStorage.setItem(STORAGE_KEY,JSON.stringify(st));
       setSavedAt(new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
     }catch(_){}
-  },[text,yaml,screen,bookings,cfgOverride,suggestions,drafts,advanced,pick,userView]);
+  },[text,yaml,localScreen,localBookings,localCfgOverride,suggestions,drafts,advanced,pick,userView]);
+
+  // 가맹점 모드(점주가 설계 수정): 바뀐 설계를 가맹점 저장소에 저장하도록 StoreApp에 알린다.
+  useEffect(()=>{
+    if(!extRef.current) return;
+    if(extSkipRef.current){ extSkipRef.current=false; return; }
+    const t=setTimeout(()=>{ try{ extRef.current.onPersist({text,yaml,cfgOverride}); }catch(_){} }, 500);
+    return ()=>clearTimeout(t);
+  },[text,yaml,cfgOverride]);
+
+  // 스튜디오에서 가맹점을 개설/불러온 뒤 설계를 고치면 그 가맹점에 자동 저장(디바운스)
+  useEffect(()=>{
+    if(extRef.current || !activeStore) return;
+    const st={text,yaml,cfgOverride};
+    const serialized=JSON.stringify(st);
+    if(serialized===lastSavedRef.current) return;
+    const t=setTimeout(async()=>{
+      try{
+        await repo.updateStore(activeStore.code,{pin:activeStore.pin,patch:{state:st}});
+        lastSavedRef.current=serialized;
+        setStoreSavedAt(new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+      }catch(e){ setStorePanelMsg("가맹점 자동 저장 실패: "+(e?.message||e)); }
+    }, 700);
+    return ()=>clearTimeout(t);
+  },[repo,activeStore,text,yaml,cfgOverride]);
 
   // 공유 링크로 들어온 경우: 주소의 #state= 는 이미 상태에 반영했으니 지운다.
   useEffect(()=>{
@@ -424,9 +558,9 @@ export default function App(){
     if(!st||typeof st!=="object"||(typeof st.yaml!=="string"&&typeof st.text!=="string")) throw new Error("Environment Studio 저장 파일이 아니에요.");
     if(typeof st.text==="string") setText(st.text);
     if(typeof st.yaml==="string") setYaml(st.yaml);
-    if(["design","user","admin"].includes(st.screen)) setScreen(st.screen);
-    if(Array.isArray(st.bookings)) setBookings(st.bookings);
-    if(st.cfgOverride&&typeof st.cfgOverride==="object") setCfgOverride(st.cfgOverride);
+    if(["design","user","admin"].includes(st.screen)) setLocalScreen(st.screen);
+    if(Array.isArray(st.bookings)) setLocalBookings(st.bookings);
+    if(st.cfgOverride&&typeof st.cfgOverride==="object") setLocalCfgOverride(st.cfgOverride);
     if(Array.isArray(st.suggestions)) setSuggestions(st.suggestions);
     if(st.drafts&&typeof st.drafts==="object") setDrafts(st.drafts);
     if(typeof st.advanced==="boolean") setAdvanced(st.advanced);
@@ -447,7 +581,7 @@ export default function App(){
     try{ window.localStorage.removeItem(STORAGE_KEY); }catch(_){}
     try{ window.history.replaceState(null,"",window.location.pathname+window.location.search); }catch(_){}
     setText(EXAMPLES["병원"]); setYaml(""); setBusy(false); setErr(""); setSuggestions([]); setDrafts({}); setFilling(null); setReco(null);
-    setScreen("design"); setBookings([]); setCfgOverride({}); setAdvanced(false); setPick({}); setUserView("book"); setShareUrl(""); setNotice("처음 상태로 되돌렸어요.");
+    setLocalScreen("design"); setLocalBookings([]); setLocalCfgOverride({}); setAdvanced(false); setPick({}); setUserView("book"); setShareUrl(""); setActiveStore(null); lastSavedRef.current=""; setStoreSavedAt(""); setStorePanelMsg(""); setNotice("처음 상태로 되돌렸어요.");
   }
 
   async function refreshSuggestions(dsl){
@@ -512,32 +646,19 @@ export default function App(){
 
   return (
     <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
-      <style>{`*{box-sizing:border-box}button,textarea,input{font-family:${KR}}
-        textarea:focus{outline:none;border-color:${C.ink}}
-        .fade{animation:fade .3s ease both}@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
-        @keyframes spin{to{transform:rotate(360deg)}}
-        @media(prefers-reduced-motion:reduce){.fade{animation:none}}
-        .gen:hover:not(:disabled){background:${C.emD}}
-        .col::-webkit-scrollbar{width:8px}.col::-webkit-scrollbar-thumb{background:${C.line};border-radius:4px}
-        .es-wrap{max-width:1180px;margin:0 auto;padding:18px 20px 50px}
-        .es-nav{background:${C.nav};color:#fff;padding:12px 20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-        .es-nav-tabs{display:flex;gap:4px;margin-left:12px;flex-wrap:wrap;min-width:0}
-        .es-tool-btn{font-size:12px;padding:7px 12px;border-radius:9px;border:1px solid ${C.line};background:#fff;color:${C.ink};font-weight:600;cursor:pointer;white-space:nowrap}
-        .es-tool-btn:hover{border-color:${C.em};color:${C.emD}}
-        .cfg-input{width:140px}
-        @media(max-width:640px){
-          .es-nav{padding:10px 12px}
-          .es-nav-tabs{margin-left:0;width:100%}
-          .es-wrap{padding:12px 12px 40px}
-          .admin-head{flex-direction:column;align-items:stretch!important}
-          .admin-head>div:first-child{flex:0 0 auto!important}
-          .admin-tabs{width:100%}
-          .admin-tabs button{flex:1 1 auto}
-          .booking-actions{width:100%;justify-content:flex-end}
-          .cfg-input{width:120px!important;max-width:48vw}
-          .adv-grid{grid-template-columns:1fr!important}
-        }`}</style>
+      <style>{GLOBAL_CSS}</style>
 
+      {ext ? (
+        <div className="es-nav">
+          <div style={{display:"flex",gap:3}}><span style={{width:12,height:12,borderRadius:3,background:C.em}}/><span style={{width:12,height:12,borderRadius:3,background:C.ai}}/></div>
+          <span style={{fontFamily:MONO,fontSize:13,fontWeight:700}}>Environment Studio</span>
+          <span className="store-badge">🏪 {ext.storeName} · {ext.code}</span>
+          <span style={{marginLeft:"auto",display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+            {ext.saveLabel && <span style={{fontSize:11,color:"#B7B8B1"}}>{ext.saveLabel}</span>}
+            <button className="es-tool-btn" onClick={ext.onExit}>← 관리자 화면으로</button>
+          </span>
+        </div>
+      ) : (
       <div className="es-nav">
         <div style={{display:"flex",gap:3}}><span style={{width:12,height:12,borderRadius:3,background:C.em}}/><span style={{width:12,height:12,borderRadius:3,background:C.ai}}/></div>
         <span style={{fontFamily:MONO,fontSize:13,fontWeight:700}}>Environment Studio</span>
@@ -550,19 +671,29 @@ export default function App(){
           : <span style={{fontSize:11,padding:"2px 8px",borderRadius:99,background:"#2A2C29",color:"#B7B8B1",fontFamily:MONO}}>말로 만드는 운영 환경</span>}
         <span style={{marginLeft:"auto",fontSize:11,color:"#B7B8B1"}}>{bookings.length>0?`예약/신청 ${bookings.length}건`:"자동 저장 켜짐"}</span>
       </div>
+      )}
 
-      {/* 사용자/관리자 화면 */}
-      {screen==="user" && nenv && <div className="es-wrap"><UserScreen nenv={nenv} bookings={bookings} addBooking={addBooking} updateBooking={updateBooking} pick={pick} setPick={setPick} view={userView} setView={setUserView}/></div>}
-      {screen==="admin" && nenv && <div className="es-wrap"><AdminScreen nenv={nenv} bookings={bookings} updateBooking={updateBooking} addBooking={addBooking} updateConfig={updateConfig}/></div>}
+      {/* 사용자/관리자 화면 (가맹점 모드에서는 StoreApp이 전용 화면을 그린다) */}
+      {!ext && screen==="user" && nenv && <div className="es-wrap"><UserScreen nenv={nenv} bookings={bookings} addBooking={addBooking} updateBooking={updateBooking} pick={pick} setPick={setPick} view={userView} setView={setUserView}/></div>}
+      {!ext && screen==="admin" && nenv && <div className="es-wrap"><AdminScreen nenv={nenv} bookings={bookings} updateBooking={updateBooking} addBooking={addBooking} updateConfig={updateConfig}/></div>}
 
       {screen==="design" && 
 
       <div className="es-wrap">
-        {/* 내 작업 막대 — 자동 저장 / 공유 링크 / JSON 내보내기·불러오기 / 새로 시작 */}
+        {ext && (
+          <div style={{background:C.emL,border:`1px solid ${C.em}33`,borderRadius:14,padding:"10px 14px",marginBottom:12,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+            <span style={{fontSize:12,fontWeight:700,color:C.emD}}>🏪 {ext.storeName} · {ext.code}</span>
+            <span style={{fontSize:11.5,color:C.muted}}>설계를 고치면 이 가맹점에 자동 저장되고 손님 화면에 반영됩니다.</span>
+          </div>
+        )}
+        {!ext && (<>
+        {/* 내 작업 막대 — 자동 저장 / 가맹점 개설 / 공유 링크 / JSON 내보내기·불러오기 / 새로 시작 */}
         <div className="es-toolbar" style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:"10px 14px",marginBottom:12,display:"flex",flexWrap:"wrap",alignItems:"center",gap:8}}>
           <span style={{fontSize:12,fontWeight:700,color:C.muted}}>내 작업</span>
           <span style={{fontSize:11.5,color:C.faint}}>{savedAt?`자동 저장됨 · ${savedAt}`:"자동 저장 준비 중"}</span>
           <div style={{marginLeft:"auto",display:"flex",gap:6,flexWrap:"wrap"}}>
+            <button className="es-tool-btn" onClick={()=>{ setStorePanelMsg(""); setStorePanel(true); }} disabled={!nenv} title={nenv?"현재 설계로 가맹점을 개설합니다":"먼저 설계를 완성하세요"} style={{borderColor:C.em,color:C.emD,background:C.emL,opacity:nenv?1:.55}}>🏪 가맹점 코드로 개설하기</button>
+            <button className="es-tool-btn" onClick={()=>{ setStorePanelMsg(""); setStorePanel(true); }} title="기존 가맹점 코드로 불러옵니다">📂 기존 가맹점 코드 불러오기</button>
             <button className="es-tool-btn" onClick={copyShareLink} title="현재 상태를 담은 공유 링크를 만듭니다">🔗 공유 링크 복사</button>
             <button className="es-tool-btn" onClick={exportJson} title="현재 상태를 JSON 파일로 내려받습니다">⬇ JSON 내보내기</button>
             <label className="es-tool-btn" style={{display:"inline-flex",alignItems:"center"}}>⬆ JSON 불러오기
@@ -580,6 +711,7 @@ export default function App(){
             <button onClick={()=>setNotice("")} style={{border:"none",background:"transparent",color:C.emD,cursor:"pointer",fontSize:12,fontWeight:700}}>×</button>
           </div>}
         </div>
+        </>)}
         {/* 입력 바 */}
         <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:16,marginBottom:16}}>
           <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}}>
@@ -639,6 +771,26 @@ export default function App(){
                 {errs.length>0?"남은 작업을 채우면 화면이 열려요":"▶ 완성된 시스템 사용해보기"}
               </button>
             </div>
+
+            {/* 가맹점 코드로 개설 — 설계 완료 영역 */}
+            {!ext && (
+            <div data-testid="franchise-card" style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:16,padding:"16px 20px",marginBottom:14}}>
+              <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+                <div style={{minWidth:0,flex:"1 1 240px"}}>
+                  <div style={{fontSize:14,fontWeight:700}}>🏪 가맹점 코드로 개설하기</div>
+                  <div style={{fontSize:12.5,color:C.muted,marginTop:4,lineHeight:1.6}}>
+                    {activeStore
+                      ? <>가맹점 코드 <b style={{fontFamily:MONO}}>{activeStore.code}</b>로 개설됨{storeSavedAt?` · 마지막 저장 ${storeSavedAt}`:""} · 설계를 고치면 이 가맹점에 자동 저장됩니다.</>
+                      : "지금 설계한 예약 화면을 가맹점 코드 하나로 열어, 손님용 예약 링크와 점주용 관리자 링크를 만들어 공유하세요."}
+                  </div>
+                </div>
+                <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+                  <button className="es-tool-btn" onClick={()=>{ setStorePanelMsg(""); setStorePanel(true); }} style={{borderColor:C.em,color:C.emD,background:C.emL,padding:"9px 15px",fontSize:13}}>🏪 {activeStore?"가맹점 링크 보기":"가맹점 코드로 개설하기"}</button>
+                  <button className="es-tool-btn" onClick={()=>{ setStorePanelMsg(""); setStorePanel(true); }} style={{padding:"9px 13px",fontSize:12.5}}>📂 기존 가맹점 코드 불러오기</button>
+                </div>
+              </div>
+            </div>
+            )}
 
             {/* 남은 작업 — 필수(꼭 채워야 시작 가능) */}
             {errs.length>0 && <div style={{marginBottom:14}}>
@@ -773,9 +925,452 @@ export default function App(){
           </div>;
         })()}
       </div>}
+
+      {storePanel && !ext && (
+        <FranchisePanel
+          repo={repo}
+          defaultName={nenv?.meta?.name || "내 매장"}
+          activeStore={activeStore}
+          initialText={text}
+          initialYaml={yaml}
+          initialCfgOverride={cfgOverride}
+          onCreated={(s)=>{
+            lastSavedRef.current=JSON.stringify({text,yaml,cfgOverride});
+            setActiveStore(s);
+            setStoreSavedAt(new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+          }}
+          onLoaded={(s, store)=>{
+            const st=store.state||{};
+            lastSavedRef.current=JSON.stringify({text:st.text||"",yaml:st.yaml||"",cfgOverride:st.cfgOverride||{}});
+            setActiveStore(s);
+            setText(st.text||""); setYaml(st.yaml||""); setLocalCfgOverride(st.cfgOverride||{});
+            setLocalScreen("design");
+            setStoreSavedAt(new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+          }}
+          onClose={()=>setStorePanel(false)}
+        />
+      )}
     </div>
   );
 }
+
+/* ══════════════════════════════════════════════
+   FRANCHISE — 가맹점 코드(멀티테넌트) 개설/불러오기 패널
+   ══════════════════════════════════════════════ */
+function FranchisePanel({repo, defaultName, activeStore, initialText, initialYaml, initialCfgOverride, onCreated, onLoaded, onClose}){
+  const [name,setName]=useState(()=> (activeStore&&activeStore.name) || defaultName || "내 매장");
+  const [code,setCode]=useState(()=> (activeStore&&activeStore.code) || "");
+  const [pin,setPin]=useState("");
+  const [loadCode,setLoadCode]=useState("");
+  const [loadPin,setLoadPin]=useState("");
+  const [busy,setBusy]=useState("");
+  const [err,setErr]=useState("");
+  const [loadErr,setLoadErr]=useState("");
+  const [msg,setMsg]=useState("");
+  const [localStores,setLocalStores]=useState([]);
+  const [copied,setCopied]=useState("");
+
+  useEffect(()=>{
+    let ok=true;
+    try{
+      Promise.resolve(repo.listStores && repo.listStores()).then(list=>{ if(ok && Array.isArray(list)) setLocalStores(list); }).catch(()=>{});
+    }catch(_){}
+    return ()=>{ ok=false; };
+  },[repo, activeStore&&activeStore.code]);
+
+  useEffect(()=>{
+    if(!activeStore) return;
+    setName(activeStore.name || defaultName || activeStore.code);
+    setCode(activeStore.code);
+    setLoadCode(activeStore.code);
+  },[activeStore]);
+
+  function autoCode(){
+    const seed=`${defaultName||""} ${name||""}`;
+    let g=generateStoreCode(seed);
+    for(let i=0;i<6 && localStores.some(s=>s.code===g);i++) g=generateStoreCode(seed);
+    setCode(g); setErr("");
+  }
+
+  async function create(){
+    if(busy) return;
+    const c=normalizeStoreCode(code);
+    const ce=storeCodeError(c); if(ce){ setErr(ce); return; }
+    const pe=pinError(pin); if(pe){ setErr(pe); return; }
+    setBusy("create"); setErr(""); setMsg("");
+    const pinUsed=pin;
+    try{
+      const store=await repo.createStore({ code:c, name:(name||"").trim()||defaultName||c, pin:pinUsed, state:{text:initialText||"", yaml:initialYaml||"", cfgOverride:initialCfgOverride||{}} });
+      setCode(store.code); setName(store.name); setPin("");
+      setMsg(`가맹점 '${store.code}' 개설 완료! 아래 전용 링크를 복사해 전달하세요.`);
+      onCreated && onCreated({ code:store.code, name:store.name, pin:pinUsed });
+    }catch(e){ setErr(e?.message || String(e)); }
+    finally{ setBusy(""); }
+  }
+
+  async function load(){
+    if(busy) return;
+    const c=normalizeStoreCode(loadCode);
+    const ce=storeCodeError(c); if(ce){ setLoadErr(ce); return; }
+    const pe=pinError(loadPin); if(pe){ setLoadErr(pe); return; }
+    setBusy("load"); setLoadErr(""); setMsg("");
+    const pinUsed=loadPin;
+    try{
+      const store=await repo.getStore(c);
+      if(!store){ setLoadErr(`가맹점 코드 '${c}'로 개설된 매장을 찾을 수 없어요.`); return; }
+      await repo.verifyAdminPin(c, pinUsed);
+      setCode(store.code); setName(store.name); setLoadPin("");
+      setMsg(`가맹점 '${store.code}'을(를) 불러왔어요. 설계를 고치면 이 가맹점에 자동 저장됩니다.`);
+      onLoaded && onLoaded({ code:store.code, name:store.name, pin:pinUsed }, store);
+    }catch(e){
+      setLoadErr(e?.code==="UNAUTHORIZED" || e?.status===401 ? "관리자 PIN이 맞지 않아요." : (e?.message || "불러오지 못했어요."));
+    }finally{ setBusy(""); }
+  }
+
+  async function copy(label, text){
+    const ok=await copyText(text);
+    setCopied(ok?label:"");
+    setTimeout(()=>setCopied(c=>c===label?"":c), 2200);
+  }
+
+  const links=activeStore ? buildStoreLinks(activeStore.code) : null;
+
+  return (
+    <div role="dialog" aria-modal="true" data-testid="franchise-panel" style={{position:"fixed",inset:0,background:"rgba(15,16,14,.5)",zIndex:1000,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"24px 12px",overflowY:"auto"}}>
+      <div style={{background:C.panel,borderRadius:18,width:"100%",maxWidth:560,padding:"20px 20px 22px",boxShadow:"0 18px 50px rgba(0,0,0,.22)"}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,marginBottom:6}}>
+          <div style={{fontSize:17,fontWeight:700}}>🏪 가맹점 코드로 개설하기</div>
+          <button type="button" onClick={onClose} aria-label="가맹점 패널 닫기" style={{border:"none",background:C.lineSoft,color:C.muted,width:30,height:30,borderRadius:99,cursor:"pointer",fontSize:14,fontWeight:700}}>✕</button>
+        </div>
+        <div style={{fontSize:12.5,color:C.muted,lineHeight:1.6,marginBottom:14}}>지금 설계한 환경과 요금 설정을 가맹점 코드로 저장하고, 손님용 예약 링크와 점주용 관리자 링크를 만듭니다.</div>
+
+        <div style={{marginBottom:12}}>
+          <div style={{fontSize:12.5,fontWeight:700,marginBottom:6}}>매장명</div>
+          <input data-testid="store-name" aria-label="매장명" value={name} onChange={e=>setName(e.target.value)} placeholder="매장명" style={inputStyle}/>
+        </div>
+        <div style={{marginBottom:12}}>
+          <div style={{fontSize:12.5,fontWeight:700,marginBottom:6}}>가맹점 코드</div>
+          <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+            <input data-testid="store-code" aria-label="가맹점 코드" value={code} onChange={e=>{ setCode(e.target.value.toLowerCase().replace(/\s+/g,"")); setErr(""); }} placeholder="예: gangnam-stay" style={{...inputStyle,flex:"1 1 180px",minWidth:0,fontFamily:MONO}}/>
+            <button type="button" className="es-tool-btn" data-testid="auto-code-btn" onClick={autoCode} style={{whiteSpace:"nowrap"}}>🎲 자동 생성</button>
+          </div>
+          <div style={{fontSize:11,color:C.faint,marginTop:5,lineHeight:1.5}}>영문 소문자·숫자·하이픈(-) 2~30자. 링크 주소에 그대로 들어갑니다.</div>
+        </div>
+        <div style={{marginBottom:14}}>
+          <div style={{fontSize:12.5,fontWeight:700,marginBottom:6}}>관리자 PIN</div>
+          <input data-testid="store-pin" aria-label="관리자 PIN" type="password" autoComplete="off" value={pin} onChange={e=>{ setPin(e.target.value); setErr(""); }} placeholder="4자 이상 (예: 4821)" style={inputStyle}/>
+          <div style={{fontSize:11,color:C.faint,marginTop:5,lineHeight:1.5}}>점주 관리자 링크에 들어올 때 확인합니다. PIN은 해시로만 저장되며 원문은 저장하지 않아요.</div>
+        </div>
+        <button type="button" data-testid="create-store-btn" onClick={create} disabled={busy==="create"} style={{width:"100%",padding:"12px",borderRadius:10,border:"none",background:busy==="create"?C.lineSoft:C.em,color:busy==="create"?C.faint:"#fff",fontSize:14,fontWeight:700,cursor:busy==="create"?"default":"pointer"}}>{busy==="create"?"개설 중…":"🏪 이 가맹점 코드로 개설하기"}</button>
+        {err && <div style={{marginTop:9,fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 11px",borderRadius:8,lineHeight:1.5}}>{err}</div>}
+        {msg && <div style={{marginTop:9,fontSize:12.5,color:C.emD,background:C.emL,padding:"8px 11px",borderRadius:8,lineHeight:1.5}}>{msg}</div>}
+
+        {links && (
+          <div style={{marginTop:14,padding:"13px 14px",background:C.emL,border:`1px solid ${C.em}33`,borderRadius:12}}>
+            <div style={{fontSize:13,fontWeight:700,color:C.emD,marginBottom:9}}>✅ 가맹점 '{activeStore.code}' 전용 링크</div>
+            {[["손님용 예약 링크", links.guest, "guest-link"], ["점주용 관리자 링크", links.admin, "admin-link"]].map(([label,url,testid])=>(
+              <div key={testid} style={{marginBottom:9}}>
+                <div style={{fontSize:11.5,fontWeight:700,color:C.emD,marginBottom:4}}>{label}</div>
+                <div className="store-link-row" style={{display:"flex",gap:6,alignItems:"center"}}>
+                  <input readOnly data-testid={testid} aria-label={label} value={url} onFocus={e=>e.target.select()} style={{flex:"1 1 220px",minWidth:0,padding:"8px 10px",borderRadius:8,border:`1px solid ${C.em}44`,fontSize:11.5,color:C.ink,background:"#fff",fontFamily:MONO}}/>
+                  <button type="button" className="es-tool-btn" onClick={()=>copy(label,url)} style={{borderColor:C.em,color:C.emD,whiteSpace:"nowrap"}}>{copied===label?"✓ 복사됨":"복사"}</button>
+                </div>
+              </div>
+            ))}
+            <div style={{fontSize:11,color:C.muted,lineHeight:1.55}}>손님 링크는 예약 화면만 보이고, 관리자 링크는 PIN 확인 후 관리자 화면이 열립니다. 설계를 수정하면 이 가맹점에 자동 저장됩니다.</div>
+          </div>
+        )}
+
+        <div style={{marginTop:16,paddingTop:14,borderTop:`1px dashed ${C.line}`}}>
+          <div style={{fontSize:13,fontWeight:700,marginBottom:6}}>📂 기존 가맹점 코드 불러오기</div>
+          <div style={{fontSize:12,color:C.muted,marginBottom:9,lineHeight:1.55}}>이미 개설한 가맹점 코드와 관리자 PIN을 입력하면 그 매장의 설계를 불러와 수정할 수 있어요.</div>
+          <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
+            <input data-testid="load-code" aria-label="불러올 가맹점 코드" value={loadCode} onChange={e=>{ setLoadCode(e.target.value.toLowerCase().replace(/\s+/g,"")); setLoadErr(""); }} placeholder="가맹점 코드" style={{...inputStyle,flex:"1 1 150px",minWidth:0,fontFamily:MONO}}/>
+            <input data-testid="load-pin" aria-label="불러올 가맹점 관리자 PIN" type="password" autoComplete="off" value={loadPin} onChange={e=>{ setLoadPin(e.target.value); setLoadErr(""); }} placeholder="관리자 PIN" style={{...inputStyle,flex:"0 1 130px",minWidth:0}}/>
+            <button type="button" className="es-tool-btn" data-testid="load-store-btn" onClick={load} disabled={busy==="load"} style={{whiteSpace:"nowrap"}}>{busy==="load"?"불러오는 중…":"불러오기"}</button>
+          </div>
+          {localStores.length>0 && (
+            <div style={{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center",marginBottom:6}}>
+              <span style={{fontSize:11,color:C.faint}}>이 브라우저에 저장된 가맹점:</span>
+              {localStores.map(s=>(
+                <button key={s.code} type="button" onClick={()=>{ setLoadCode(s.code); setLoadErr(""); }} style={{fontSize:11.5,padding:"3px 9px",borderRadius:99,border:`1px solid ${C.line}`,background:"#fff",color:C.ink,cursor:"pointer",fontFamily:MONO}}>{s.code}</button>
+              ))}
+            </div>
+          )}
+          {loadErr && <div style={{fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 11px",borderRadius:8,lineHeight:1.5}}>{loadErr}</div>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════
+   STORE MODE — ?store={code} 손님 예약 화면 / ?store={code}&role=admin 점주 관리자
+   가맹점 코드별로 저장소가 분리되어 서로의 예약·설정이 섞이지 않는다.
+   ══════════════════════════════════════════════ */
+function StoreMessage({code, title, message}){
+  return <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
+    <style>{GLOBAL_CSS}</style>
+    <div className="es-nav">
+      <div style={{display:"flex",gap:3}}><span style={{width:12,height:12,borderRadius:3,background:C.em}}/><span style={{width:12,height:12,borderRadius:3,background:C.ai}}/></div>
+      <span style={{fontFamily:MONO,fontSize:13,fontWeight:700}}>Environment Studio</span>
+    </div>
+    <div className="es-wrap" style={{maxWidth:460}}>
+      <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:18,padding:"26px 22px",marginTop:18,textAlign:"center"}}>
+        <div style={{fontSize:34,marginBottom:10}}>🏪</div>
+        <div style={{fontSize:17,fontWeight:700,marginBottom:8,overflowWrap:"anywhere"}}>{title}</div>
+        <div style={{fontSize:13,color:C.muted,lineHeight:1.65,overflowWrap:"anywhere"}}>{message}</div>
+        {code && <div style={{marginTop:12,fontFamily:MONO,fontSize:11.5,color:C.faint}}>가맹점 코드: {code}</div>}
+      </div>
+    </div>
+  </div>;
+}
+
+function StoreMessageInline({message}){
+  return <div style={{maxWidth:440,margin:"0 auto",background:C.panel,border:`1px solid ${C.line}`,borderRadius:16,padding:24,textAlign:"center",color:C.muted,fontSize:13,lineHeight:1.6}}>{message}</div>;
+}
+
+function StoreGuestHeader({store}){
+  return <div style={{background:C.panel,borderBottom:`1px solid ${C.line}`,padding:"12px 20px",display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+    <span style={{fontSize:16}}>🏪</span>
+    <span style={{fontSize:15,fontWeight:700,overflowWrap:"anywhere",minWidth:0}}>{prettyName(store.name||store.code)}</span>
+    <span data-testid="store-code-badge" style={{fontFamily:MONO,fontSize:11,padding:"3px 9px",borderRadius:99,background:C.emL,color:C.emD,fontWeight:700}}>가맹점 {store.code}</span>
+    <span style={{marginLeft:"auto",fontSize:11,color:C.faint}}>온라인 예약</span>
+  </div>;
+}
+
+function StoreApp({code, role, repo}){
+  const [store,setStore]=useState(null);
+  const [loading,setLoading]=useState(true);
+  const [loadErr,setLoadErr]=useState("");
+  const [authed,setAuthed]=useState(false);
+  const [pin,setPin]=useState("");
+  const [pinInput,setPinInput]=useState("");
+  const [pinErr,setPinErr]=useState("");
+  const [authBusy,setAuthBusy]=useState(false);
+  const [screen,setScreen]=useState("admin");   // admin | design | preview
+  const [toast,setToast]=useState("");
+  const [saveLabel,setSaveLabel]=useState("");
+  const [pick,setPick]=useState({});
+  const [view,setView]=useState("book");
+  const saveTimer=useRef(null);
+  const pendingRef=useRef(null);
+  const mountedRef=useRef(true);
+
+  const validCode=isValidStoreCode(code);
+  const nenv=useMemo(()=> store ? parseStoreEnv(store) : null, [store]);
+
+  useEffect(()=>{
+    mountedRef.current=true;
+    return ()=>{ mountedRef.current=false; if(saveTimer.current) clearTimeout(saveTimer.current); };
+  },[]);
+
+  async function refresh(silent){
+    if(!validCode){ setLoading(false); setLoadErr("가맹점 코드 형식이 올바르지 않아요. 영문 소문자·숫자·하이픈 2~30자로 입력해 주세요."); return; }
+    try{
+      const s=await repo.getStore(code);
+      if(!mountedRef.current) return;
+      if(s){ setStore(s); if(!silent) setLoadErr(""); }
+      else if(!silent) setLoadErr(`가맹점 코드 '${code}'에 해당하는 매장을 찾을 수 없어요.`);
+    }catch(e){
+      if(!silent && mountedRef.current) setLoadErr(e?.message || "가맹점 정보를 불러오지 못했어요.");
+    }finally{ if(!silent && mountedRef.current) setLoading(false); }
+  }
+
+  useEffect(()=>{ refresh(false); /* eslint-disable-next-line */ },[code]);
+
+  useEffect(()=>{
+    if(!validCode) return;
+    const tick=()=>{ if(typeof document==="undefined" || !document.hidden) refresh(true); };
+    const t=setInterval(tick, 2500);
+    const onStorage=(e)=>{ if(!e || e.key===STORES_KEY || e.key==null) refresh(true); };
+    const onVis=()=>{ if(typeof document==="undefined" || !document.hidden) refresh(true); };
+    try{ window.addEventListener("storage", onStorage); document.addEventListener("visibilitychange", onVis); }catch(_){}
+    return ()=>{ clearInterval(t); try{ window.removeEventListener("storage", onStorage); document.removeEventListener("visibilitychange", onVis); }catch(_){} };
+    /* eslint-disable-next-line */
+  },[code,validCode]);
+
+  async function submitPin(e){
+    if(e && e.preventDefault) e.preventDefault();
+    if(authBusy) return;
+    setPinErr("");
+    const p=String(pinInput);
+    if(!p){ setPinErr("관리자 PIN을 입력하세요."); return; }
+    setAuthBusy(true);
+    try{
+      const s=await repo.verifyAdminPin(code, p);
+      if(s) setStore(s);
+      setPin(p); setAuthed(true); setScreen("admin"); setPinInput("");
+    }catch(err){
+      setPinErr(err?.code==="UNAUTHORIZED" || err?.status===401 ? "관리자 PIN이 맞지 않아요." : (err?.code==="NOT_FOUND" ? "가맹점을 찾을 수 없어요." : (err?.message || "확인하지 못했어요.")));
+    }finally{ setAuthBusy(false); }
+  }
+
+  const addBooking=async(b)=>{
+    try{
+      const created=await repo.addBooking(code, b);
+      if(mountedRef.current) setStore(s=>{
+        if(!s) return s;
+        const list=(s.bookings||[]).filter(x=>x.id!==created.id);
+        return {...s, bookings:[...list, created]};
+      });
+      return created;
+    }catch(e){ if(mountedRef.current) setToast("예약 저장 실패: "+(e?.message||e)); return null; }
+  };
+
+  const updateBooking=async(id, patch, opts={})=>{
+    try{
+      const u=await repo.updateBooking(code, id, patch, { pin: opts.pin!==undefined ? opts.pin : pin });
+      if(mountedRef.current) setStore(s=> s ? {...s, bookings:(s.bookings||[]).map(b=>b.id===id ? {...b, ...u} : b)} : s);
+      return u;
+    }catch(e){ if(mountedRef.current) setToast("변경 저장 실패: "+(e?.message||e)); return null; }
+  };
+
+  const updateConfig=async(key, val)=>{
+    if(!store) return;
+    const nextState={...(store.state||{}), cfgOverride:{...((store.state&&store.state.cfgOverride)||{}), [key]:val}};
+    setStore(s=> s ? {...s, state:nextState} : s);
+    try{
+      const updated=await repo.updateStore(code, { pin, patch:{ state:nextState } });
+      if(mountedRef.current) setStore(updated);
+      setSaveLabel("요금 설정 저장됨 · "+new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+    }catch(e){ setToast("설정 저장 실패: "+(e?.message||e)); refresh(true); }
+  };
+
+  const persistState=(st)=>{
+    if(!store) return;
+    const nextState={...(store.state||{}), text:st.text, yaml:st.yaml, cfgOverride:st.cfgOverride||{}};
+    pendingRef.current=nextState;
+    setStore(s=> s ? {...s, state:nextState} : s);
+    if(saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current=setTimeout(()=>{ saveTimer.current=null; flushSave(); }, 450);
+  };
+
+  async function flushSave(){
+    const st=pendingRef.current;
+    if(!st) return;
+    pendingRef.current=null;
+    try{
+      const updated=await repo.updateStore(code, { pin, patch:{ state:st } });
+      if(mountedRef.current) setStore(s=> s ? {...s, ...updated, state: updated.state || st} : updated);
+      setSaveLabel("설계 저장됨 · "+new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+    }catch(e){ if(mountedRef.current) setToast("설계 저장 실패: "+(e?.message||e)); }
+  }
+
+  const exitDesign=async()=>{
+    if(saveTimer.current){ clearTimeout(saveTimer.current); saveTimer.current=null; }
+    if(pendingRef.current) await flushSave();
+    setScreen("admin");
+  };
+
+  if(loading){
+    return <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
+      <style>{GLOBAL_CSS}</style>
+      <div className="es-wrap"><div style={{padding:60,textAlign:"center",color:C.muted,fontSize:13}}><Spin/> 가맹점 정보를 불러오는 중…</div></div>
+    </div>;
+  }
+  if(!store){
+    return <StoreMessage code={code} title="매장을 찾을 수 없어요" message={loadErr || `'${code}' 가맹점 코드로 개설된 매장이 없어요. 링크가 정확한지 다시 확인해 주세요.`}/>;
+  }
+
+  // ── 손님용 예약 화면 (?store={code}) — 스튜디오 설계 UI 없이 예약 화면만 ──
+  if(role!=="admin"){
+    return <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
+      <style>{GLOBAL_CSS}</style>
+      <StoreGuestHeader store={store}/>
+      <div className="es-wrap">
+        {toast && <div style={{maxWidth:440,margin:"0 auto 10px",background:C.warnL,color:C.warn,fontSize:12.5,padding:"8px 12px",borderRadius:9}}>{toast}</div>}
+        {!nenv
+          ? <StoreMessageInline message="이 매장의 예약 화면이 아직 준비되지 않았어요."/>
+          : <UserScreen nenv={nenv} bookings={store.bookings||[]} addBooking={addBooking}
+              updateBooking={(id,patch)=>updateBooking(id,patch,{})} pick={pick} setPick={setPick} view={view} setView={setView}
+              footerText={`${prettyName(store.name||store.code)} · 가맹점 코드 ${store.code}`}/>}
+      </div>
+    </div>;
+  }
+
+  // ── 점주용 관리자 링크: PIN 확인 ──
+  if(!authed){
+    return <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
+      <style>{GLOBAL_CSS}</style>
+      <StoreGuestHeader store={store}/>
+      <div className="es-wrap" style={{maxWidth:440}}>
+        <form onSubmit={submitPin} style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:18,padding:"22px 20px",marginTop:16}}>
+          <div style={{fontSize:17,fontWeight:700,marginBottom:6}}>🔐 점주 관리자 확인</div>
+          <div style={{fontSize:12.5,color:C.muted,lineHeight:1.65,marginBottom:14}}>'{prettyName(store.name||store.code)}' 관리자 화면을 열려면 개설할 때 정한 관리자 PIN을 입력하세요.</div>
+          <input data-testid="admin-pin" aria-label="관리자 PIN" type="password" inputMode="numeric" autoComplete="off" value={pinInput} onChange={e=>{ setPinInput(e.target.value); setPinErr(""); }} placeholder="관리자 PIN" autoFocus style={inputStyle}/>
+          {pinErr && <div style={{color:C.warn,fontSize:12.5,marginTop:8}}>{pinErr}</div>}
+          <button type="submit" data-testid="admin-login-btn" disabled={authBusy} style={{...btnMain,background:authBusy?C.lineSoft:C.em,color:authBusy?C.faint:"#fff",cursor:authBusy?"default":"pointer"}}>{authBusy?"확인 중…":"관리자 화면 열기"}</button>
+        </form>
+      </div>
+    </div>;
+  }
+
+  // ── 점주용 관리자: 설계 수정 (스튜디오 재사용, 가맹점 저장소에 자동 저장) ──
+  if(screen==="design"){
+    const st=store.state||{};
+    const ctx={
+      code: store.code, storeName: store.name,
+      screen: "design",
+      setScreen: (s)=>{ if(s==="admin") exitDesign(); else if(s==="user") setScreen("preview"); else setScreen(s); },
+      bookings: store.bookings||[],
+      addBooking: addBooking,
+      updateBooking: (id,patch)=>updateBooking(id,patch,{pin}),
+      cfgOverride: st.cfgOverride||{},
+      updateConfig: (k,v)=>updateConfig(k,v),
+      onPersist: persistState,
+      onExit: exitDesign,
+      saveLabel: saveLabel,
+    };
+    return <StudioApp key={store.code} boot={{text: st.text||"", yaml: st.yaml||"", cfgOverride: st.cfgOverride||{}, screen:"design"}} repo={repo} storeCtx={ctx}/>;
+  }
+
+  // ── 점주용 관리자: 손님 화면 미리보기 ──
+  if(screen==="preview"){
+    return <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
+      <style>{GLOBAL_CSS}</style>
+      <div className="es-nav">
+        <div style={{display:"flex",gap:3}}><span style={{width:12,height:12,borderRadius:3,background:C.em}}/><span style={{width:12,height:12,borderRadius:3,background:C.ai}}/></div>
+        <span style={{fontFamily:MONO,fontSize:13,fontWeight:700}}>Environment Studio</span>
+        <span className="store-badge">🏪 {store.name} · {store.code}</span>
+        <span style={{fontSize:11,color:"#B7B8B1"}}>손님 화면 미리보기</span>
+        <button className="es-tool-btn" style={{marginLeft:"auto"}} onClick={()=>setScreen("admin")}>← 관리자 화면</button>
+      </div>
+      <div className="es-wrap">
+        {!nenv
+          ? <StoreMessageInline message="이 매장의 예약 화면이 아직 준비되지 않았어요."/>
+          : <UserScreen nenv={nenv} bookings={store.bookings||[]} addBooking={addBooking}
+              updateBooking={(id,patch)=>updateBooking(id,patch,{pin})} pick={pick} setPick={setPick} view={view} setView={setView}
+              footerText={`${prettyName(store.name||store.code)} · 가맹점 코드 ${store.code}`}/>}
+      </div>
+    </div>;
+  }
+
+  // ── 점주용 관리자 화면 ──
+  return <div style={{background:C.bg,minHeight:"100vh",fontFamily:KR,color:C.ink}}>
+    <style>{GLOBAL_CSS}</style>
+    <div className="es-nav">
+      <div style={{display:"flex",gap:3}}><span style={{width:12,height:12,borderRadius:3,background:C.em}}/><span style={{width:12,height:12,borderRadius:3,background:C.ai}}/></div>
+      <span style={{fontFamily:MONO,fontSize:13,fontWeight:700}}>Environment Studio</span>
+      <span className="store-badge">🏪 {store.name} · {store.code}</span>
+      <span style={{fontSize:11,color:"#B7B8B1"}}>점주 관리자</span>
+      <span style={{marginLeft:"auto",display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+        {saveLabel && <span style={{fontSize:11,color:"#B7B8B1"}}>{saveLabel}</span>}
+        <button className="es-tool-btn" data-testid="edit-design-btn" onClick={()=>setScreen("design")}>🛠 설계 수정</button>
+        <button className="es-tool-btn" onClick={()=>setScreen("preview")}>👤 손님 화면 미리보기</button>
+        <button className="es-tool-btn" onClick={async()=>{ await refresh(true); setToast("최신 상태로 새로고침했어요."); }} aria-label="새로고침">↻</button>
+      </span>
+    </div>
+    <div className="es-wrap">
+      {toast && <div style={{background:C.warnL,color:C.warn,fontSize:12.5,padding:"8px 12px",borderRadius:9,marginBottom:10,display:"flex",justifyContent:"space-between",gap:8,alignItems:"center"}}><span style={{minWidth:0,overflowWrap:"anywhere"}}>{toast}</span><button onClick={()=>setToast("")} style={{border:"none",background:"transparent",color:C.warn,fontWeight:700,cursor:"pointer"}}>×</button></div>}
+      <div style={{fontSize:12,color:C.muted,marginBottom:8,lineHeight:1.55}}>여기서 바꾼 예약 상태·요금 설정은 손님용 링크(<b style={{fontFamily:MONO}}>?store={store.code}</b>)에 바로 반영됩니다.</div>
+      {!nenv
+        ? <StoreMessageInline message="이 매장의 환경 설계를 읽을 수 없어요. '설계 수정'에서 YAML을 확인해 주세요."/>
+        : <AdminScreen nenv={nenv} bookings={store.bookings||[]} updateBooking={(id,patch)=>updateBooking(id,patch,{pin})} addBooking={addBooking} updateConfig={updateConfig}/>}
+    </div>
+  </div>;
+}
+
 /* ══════════════════════════════════════════════
    USER PREVIEW — 완성된 DSL을 읽어 실제 사용자 화면을 생성.
    도메인별 분기 없음. resources/occupancy/states/workflows/rules를 읽어서.
@@ -784,7 +1379,7 @@ export default function App(){
    USER SCREEN — 완성된 DSL(정규화본)로 실제 예약/신청. 결과는 Runtime Store에 저장.
    점유 겹침은 진짜로 검사한다(이미 예약된 슬롯은 막힘).
    ══════════════════════════════════════════════ */
-function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,setView}){
+function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,setView,footerText}){
   const kind=nenv.kind;                 // slot | day | range | none | approval
   const res=nenv.resources[0];
   const cfg=nenv.configuration||{};
@@ -827,7 +1422,7 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
     const ent=nenv.entities[0]||nenv.relationships[0];
     const entFields=(ent?.fields||[]).filter(f=>!/^id$/i.test(f.key)&&!RAW_TYPES.has(String(f.key).toLowerCase())&&fieldLabel(f));
     const approvalQuote=spec&&spec.basePrice!=null ? computeQuote(spec,{units:1,dates:null,inputs:{...pick,...(pick.inputs||{})}}) : null;
-    return <ScreenFrame title={prettyName(nenv.meta.name)} sub="신청 화면" view={view} setView={setView} mineCount={myBookings.length}>
+    return <ScreenFrame title={prettyName(nenv.meta.name)} sub="신청 화면" view={view} setView={setView} mineCount={myBookings.length} footer={footerText}>
       {view==="mine" ? <MineView/> : doneState
         ? <Success msg={doneState.msg} quote={doneState.quote} onMore={()=>{setDoneState(null);setPick({});}} onMine={()=>{setDoneState(null);setView("mine");}}/>
         : <>
@@ -880,7 +1475,7 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
   const quoteUnits = unit==="range" ? (nights>0?nights:1) : (unit==="none"&&alloc==="quantity") ? Math.max(1,+(pick.qty||1)) : 1;
   const quote = spec && spec.basePrice!=null ? computeQuote(spec,{units:quoteUnits,dates:quoteDates,inputs:pick.inputs||{}}) : null;
 
-  return <ScreenFrame title={prettyName(nenv.meta.name)} sub="예약 화면" view={view} setView={setView} mineCount={myBookings.length}>
+  return <ScreenFrame title={prettyName(nenv.meta.name)} sub="예약 화면" view={view} setView={setView} mineCount={myBookings.length} footer={footerText}>
     {view==="mine" ? <MineView/> : doneState
       ? <Success msg={doneState.msg} quote={doneState.quote} onMore={()=>{setDoneState(null);setPick({});}} onMine={()=>{setDoneState(null);setView("mine");}}/>
       : <>
@@ -1147,7 +1742,7 @@ const inp={fontSize:12.5,width:70,padding:"4px 8px",borderRadius:6,border:`1px s
 const btnMain={width:"100%",padding:"14px",borderRadius:12,border:"none",background:C.em,color:"#fff",fontSize:15,fontWeight:700,cursor:"pointer",marginTop:8};
 const qtyBtn={width:38,height:38,borderRadius:9,border:`1px solid ${C.line}`,background:"#fff",fontSize:18,cursor:"pointer"};
 
-function ScreenFrame({title,sub,children,view,setView,mineCount}){
+function ScreenFrame({title,sub,children,view,setView,mineCount,footer}){
   return <div style={{maxWidth:440,margin:"0 auto",background:C.panel,borderRadius:20,overflow:"hidden",border:`1px solid ${C.line}`,boxShadow:"0 6px 24px rgba(0,0,0,.06)"}}>
     <div style={{background:C.ink,color:"#fff",padding:"16px 18px"}}>
       <div style={{fontSize:11,color:"#9B9C94",marginBottom:2}}>{sub}</div>
@@ -1159,7 +1754,7 @@ function ScreenFrame({title,sub,children,view,setView,mineCount}){
       ))}
     </div>}
     <div style={{padding:18}}>{children}</div>
-    <div style={{padding:"12px 18px",background:C.bg,borderTop:`1px solid ${C.line}`,fontSize:11,color:C.faint,textAlign:"center"}}>방금 만든 환경 설계로 자동 생성된 화면입니다.</div>
+    <div style={{padding:"12px 18px",background:C.bg,borderTop:`1px solid ${C.line}`,fontSize:11,color:C.faint,textAlign:"center",overflowWrap:"anywhere"}}>{footer || "방금 만든 환경 설계로 자동 생성된 화면입니다."}</div>
   </div>;
 }
 function Success({msg,onMore,onMine,quote}){
