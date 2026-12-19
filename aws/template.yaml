@@ -26,8 +26,8 @@ Globals:
 
 Resources:
   # ── DynamoDB 단일 테이블 ──────────────────────────────────
-  # 가맹점 메타 : PK=STORE#{code}, SK=META
-  # 예약/신청   : PK=STORE#{code}, SK=BOOKING#{id}
+  # 가맹점 메타 : PK=STORE#{code}, SK=META  (name, address, pinHash, state, blockedSlots, bookingSeq)
+  # 예약/신청   : PK=STORE#{code}, SK=BOOKING#{id}  (id, status, data(JSON), createdAt)
   # 가맹점 코드별로 PK 파티션이 달라 데이터가 완전히 격리된다.
   StoresTable:
     Type: AWS::DynamoDB::Table

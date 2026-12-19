@@ -1,11 +1,15 @@
 // Environment Studio — 가맹점(멀티테넌트) 백엔드 Lambda 핸들러 (Node.js 20+, ESM)
 // ─────────────────────────────────────────────────────────────────────────
 // API (API Gateway HTTP API → 이 Lambda):
-//   POST   /stores                       가맹점 개설 { code, name, pin, state }
-//   GET    /stores/{code}                가맹점 조회(공개, PIN 해시 제외)
-//   PUT    /stores/{code}                가맹점 설정·설계 수정 { pin, name?, state? }  ← PIN 필요
-//   POST   /stores/{code}/bookings       예약/신청 추가 { booking }
-//   PATCH  /stores/{code}/bookings/{id}  예약 상태 변경 { pin?, patch } ← 관리자 변경은 PIN 필요, 손님 "취소"는 허용
+//   POST   /stores                       가맹점 개설 { code, name, pin, state, address? }
+//   GET    /stores/{code}                가맹점 조회(공개, PIN 해시 제외 · bookings·blockedSlots 포함)
+//   PUT    /stores/{code}                가맹점 설정·설계 수정 { pin, name?, address?, blockedSlots?, state? }  ← PIN 필요
+//   POST   /stores/{code}/bookings       예약/신청 추가 { booking }  ← 차단·정원·중복하면 409 로 거절
+//   PATCH  /stores/{code}/bookings/{id}  예약 취소·변경 { pin?, patch } ← 관리자 변경은 PIN 필요,
+//                                        손님은 취소(상태 '취소')와 날짜/시간·인원/옵션 변경을 PIN 없이 허용
+//
+// 차단(blockedSlots)은 META 아이템에 JSON 문자열로 저장한다.
+//   [{ id, date?:"YYYY-MM-DD", weekday?:0~6, time?:"HH:MM"|null, allDay, reason, createdAt }]
 //
 // DynamoDB 단일 테이블 설계 (PK = STORE#{code}):
 //   가맹점 메타 : PK=STORE#{code}, SK=META        (name, pinHash, state, bookingSeq, createdAt, updatedAt)
@@ -19,6 +23,11 @@
 // 테스트에서는 createHandler({ repo }) 로 저장소를 주입해 AWS 없이 검증한다.
 
 import crypto from "node:crypto";
+import {
+  patchNeedsPin, normalizeStatus, isCancelledStatus, validateBookingCandidate,
+  normalizeBlockedSlotList, patchTouchesSchedule,
+} from "./booking_ops.mjs";
+export { patchNeedsPin };
 
 /* ── 가맹점 코드·PIN 검증 (프론트 src/store_repository.js 와 같은 규칙/형식) ── */
 export const STORE_CODE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -99,14 +108,6 @@ function sanitizeState(state) {
   };
 }
 
-function patchNeedsPin(patch) {
-  const p = patch && typeof patch === "object" ? patch : {};
-  const keys = Object.keys(p);
-  if (keys.length === 0) return true;
-  if (keys.length === 1 && keys[0] === "status" && p.status === "취소") return false;
-  return true;
-}
-
 /* ── DynamoDB 단일 테이블 저장소 ──────────────────────────── */
 // 저수준(@aws-sdk/client-dynamodb) AttributeValue 로 직접 marshalling 한다.
 function toAttr(v) {
@@ -170,8 +171,10 @@ export function createDynamoRepository({ client, commands, tableName }) {
     return {
       code: meta.code,
       name: meta.name,
+      address: meta.address || "",
       state: sanitizeState(parseJson(meta.state, {})),
       bookings,
+      blockedSlots: normalizeBlockedSlotList(parseJson(meta.blockedSlots, [])),
       createdAt: meta.createdAt || null,
       updatedAt: meta.updatedAt || null,
     };
@@ -214,7 +217,7 @@ export function createDynamoRepository({ client, commands, tableName }) {
       return meta ? meta.pinHash || null : null;
     },
 
-    async createStore({ code, name, pinHash, state }) {
+    async createStore({ code, name, pinHash, state, address }) {
       const norm = normalizeStoreCode(code);
       const now = Date.now();
       const item = {
@@ -223,8 +226,10 @@ export function createDynamoRepository({ client, commands, tableName }) {
         type: { S: "store" },
         code: { S: norm },
         name: { S: String(name == null ? "" : name).trim() || norm },
+        address: { S: String(address == null ? "" : address).trim().slice(0, 200) },
         pinHash: { S: pinHash },
         state: { S: JSON.stringify(sanitizeState(state)) },
+        blockedSlots: { S: "[]" },
         bookingSeq: { N: "0" },
         createdAt: { N: String(now) },
         updatedAt: { N: String(now) },
@@ -256,26 +261,39 @@ export function createDynamoRepository({ client, commands, tableName }) {
         if (patch.state.cfgOverride && typeof patch.state.cfgOverride === "object") nextState.cfgOverride = patch.state.cfgOverride;
       }
       const name = patch.name != null ? String(patch.name).trim() || meta.name : meta.name;
+      const address = patch.address != null ? String(patch.address).trim().slice(0, 200) : (meta.address || "");
+      const blockedSlots = patch.blockedSlots !== undefined
+        ? normalizeBlockedSlotList(patch.blockedSlots)
+        : normalizeBlockedSlotList(parseJson(meta.blockedSlots, []));
       const now = Date.now();
       await client.send(
         new UpdateItemCommand({
           TableName: table,
           Key: metaKey(code),
           ConditionExpression: "attribute_exists(PK) AND attribute_exists(SK)",
-          UpdateExpression: "SET #name = :name, #state = :state, updatedAt = :updatedAt",
+          UpdateExpression: "SET #name = :name, address = :address, blockedSlots = :blockedSlots, #state = :state, updatedAt = :updatedAt",
           ExpressionAttributeNames: { "#name": "name", "#state": "state" },
           ExpressionAttributeValues: {
             ":name": { S: name },
+            ":address": { S: address },
+            ":blockedSlots": { S: JSON.stringify(blockedSlots) },
             ":state": { S: JSON.stringify(nextState) },
             ":updatedAt": { N: String(now) },
           },
         })
       );
+      const items = await listBookingItems(code);
+      const bookings = items
+        .map((it) => parseJson(it.data, null))
+        .filter(Boolean)
+        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
       return {
         code: meta.code,
         name,
+        address,
         state: nextState,
-        bookings: [],
+        bookings,
+        blockedSlots,
         createdAt: meta.createdAt || null,
         updatedAt: now,
       };
@@ -284,6 +302,17 @@ export function createDynamoRepository({ client, commands, tableName }) {
     async addBooking(code, booking) {
       const norm = normalizeStoreCode(code);
       const now = Date.now();
+      if (!booking || typeof booking !== "object") {
+        throw new StoreError("예약 내용이 없어요.", "BAD_REQUEST", 400);
+      }
+      // 차단(휴무)·중복·정원 검증 — 기존 예약 전체를 읽어 같은 규칙으로 판정한다.
+      const meta = await getMeta(norm);
+      if (!meta) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+      const existing = (await listBookingItems(norm)).map((it) => parseJson(it.data, null)).filter(Boolean);
+      const blockedSlots = normalizeBlockedSlotList(parseJson(meta.blockedSlots, []));
+      const candidate = { ...booking, createdAt: now, status: normalizeStatus(booking.status) || "확정" };
+      const check = validateBookingCandidate(existing, blockedSlots, candidate, { now });
+      if (!check.ok) throw new StoreError(check.message, check.code, 409);
       let seqOut;
       try {
         seqOut = await client.send(
@@ -308,7 +337,7 @@ export function createDynamoRepository({ client, commands, tableName }) {
         ...booking,
         id,
         createdAt: now,
-        status: booking.status || "확정",
+        status: normalizeStatus(booking.status) || "확정",
       };
       await client.send(
         new PutItemCommand({
@@ -335,7 +364,18 @@ export function createDynamoRepository({ client, commands, tableName }) {
       const item = out && out.Item ? unmarshallItem(out.Item) : null;
       if (!item) throw new StoreError("예약을 찾을 수 없어요.", "NOT_FOUND", 404);
       const current = parseJson(item.data, { id });
-      const updated = { ...current, ...patch };
+      const clean = patch && typeof patch === "object" ? { ...patch } : {};
+      if ("status" in clean) clean.status = normalizeStatus(clean.status);
+      const updated = { ...current, ...clean };
+      const reviving = isCancelledStatus(current.status) && !isCancelledStatus(updated.status);
+      const needCheck = !isCancelledStatus(updated.status) && updated.kind !== "block" && (patchTouchesSchedule(clean) || reviving);
+      if (needCheck) {
+        const meta = await getMeta(norm);
+        const blockedSlots = normalizeBlockedSlotList(parseJson(meta ? meta.blockedSlots : "[]", []));
+        const existing = (await listBookingItems(norm)).map((it) => parseJson(it.data, null)).filter(Boolean);
+        const check = validateBookingCandidate(existing, blockedSlots, updated, { now: Date.now(), ignoreId: id });
+        if (!check.ok) throw new StoreError(check.message, check.code, 409);
+      }
       await client.send(
         new PutItemCommand({
           TableName: table,
@@ -418,6 +458,7 @@ export function createHandler({ repo, allowOrigin } = {}) {
         const store = await repo.createStore({
           code,
           name: body.name != null && String(body.name).trim() ? String(body.name).trim() : code,
+          address: body.address != null ? String(body.address).trim().slice(0, 200) : "",
           pinHash,
           state: sanitizeState(body.state),
         });
@@ -432,10 +473,30 @@ export function createHandler({ repo, allowOrigin } = {}) {
         if (method !== "PATCH") return json(405, { error: "허용되지 않는 메서드예요.", code: "METHOD_NOT_ALLOWED" });
         const body = parseBody(event);
         const patch = body.patch && typeof body.patch === "object" ? body.patch : {};
+        // 빈 패치는 PIN 확인용으로만 쓰인다(관리자 링크 인증) — 상태 변경이 없으니 PIN만 확인하고 돌려준다.
+        if (Object.keys(patch).length === 0) {
+          const hash = await repo.getPinHash(code);
+          if (!hash) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+          if (!verifyPin(body.pin == null ? "" : body.pin, hash)) {
+            throw new StoreError("관리자 PIN이 필요해요.", "UNAUTHORIZED", 401);
+          }
+          const booking = await repo.updateBooking(code, id, {}, { pin: body.pin });
+          return json(200, { booking });
+        }
         if (patchNeedsPin(patch)) {
           const hash = await repo.getPinHash(code);
           if (!hash) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
           if (!verifyPin(body.pin == null ? "" : body.pin, hash)) {
+            throw new StoreError("관리자 PIN이 필요해요.", "UNAUTHORIZED", 401);
+          }
+        }
+        // 기간 차단(block) 해제는 손님 취소 규칙에 포함하지 않는다.
+        const storeForKind = await repo.getStore(code);
+        if (!storeForKind) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+        const targetBooking = (storeForKind.bookings || []).find((b) => b.id === id);
+        if (targetBooking && targetBooking.kind === "block" && "status" in patch) {
+          const hash = await repo.getPinHash(code);
+          if (!verifyPin(body.pin == null ? "" : body.pin, hash || "")) {
             throw new StoreError("관리자 PIN이 필요해요.", "UNAUTHORIZED", 401);
           }
         }
@@ -473,6 +534,8 @@ export function createHandler({ repo, allowOrigin } = {}) {
           }
           const patch = {};
           if (body.name !== undefined) patch.name = body.name;
+          if (body.address !== undefined) patch.address = body.address;
+          if (body.blockedSlots !== undefined) patch.blockedSlots = normalizeBlockedSlotList(body.blockedSlots);
           if (body.state !== undefined) patch.state = sanitizeState(body.state);
           const store = await repo.updateStore(code, { pin: body.pin, patch });
           return json(200, { store });
