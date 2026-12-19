@@ -10,6 +10,15 @@ import {
   STORES_KEY, createStoreRepository, normalizeStoreCode, storeCodeError, isValidStoreCode,
   generateStoreCode, pinError,
 } from "./store_repository.js";
+import { parseYaml } from "./yaml_lite.js";
+import {
+  buildBlockedSlot, blockedSlotOnDate, blockedSlotLabel, isCancelledStatus, normalizeStatus,
+  validateBookingCandidate, parseSlotKey, parseDateToken, WEEKDAY_NAMES,
+} from "../aws/booking_ops.mjs";
+import {
+  storeGuestUrl, storeAdminUrl, qrSvgDataUrl, downloadQrPng, qrFileName,
+} from "./qr_code.js";
+import { planRuleChange, RULE_EXAMPLES } from "./rule_nlp.js";
 
 const C = {
   bg:"#F4F5F2", panel:"#FFFFFF", ink:"#1A1B18", muted:"#6E6F68", faint:"#9B9C94",
@@ -40,6 +49,8 @@ const GLOBAL_CSS = `*{box-sizing:border-box}button,textarea,input{font-family:${
   .es-tool-btn:hover{border-color:${C.em};color:${C.emD}}
   .cfg-input{width:140px}
   .store-badge{font-family:${MONO};font-size:11px;padding:3px 9px;border-radius:99px;background:#2A2C29;color:#D8D9D2;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+  .qr-panel{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
+  .store-link-row input{min-width:0}
   @media(max-width:640px){
     .es-nav{padding:10px 12px}
     .es-nav-tabs{margin-left:0;width:100%}
@@ -52,7 +63,17 @@ const GLOBAL_CSS = `*{box-sizing:border-box}button,textarea,input{font-family:${
     .cfg-input{width:120px!important;max-width:48vw}
     .adv-grid{grid-template-columns:1fr!important}
     .store-link-row{flex-direction:column;align-items:stretch!important}
-    .store-link-row input{width:100%!important}
+    .store-link-row input{width:100%!important;flex:0 0 auto!important;min-height:0!important}
+    .qr-panel{grid-template-columns:1fr!important}
+    .ops-form{flex-direction:column;align-items:stretch!important}
+    .ops-form label,.ops-form input,.ops-form select,.ops-form button{width:100%!important}
+    .rule-diff-row{align-items:flex-start!important}
+    .booking-edit select,.booking-edit input{max-width:100%}
+  }
+  @media print{
+    body *{visibility:hidden!important}
+    .qr-print-card,.qr-print-card *{visibility:visible!important}
+    .qr-print-card{position:absolute!important;left:0!important;top:0!important;margin:0!important;box-shadow:none!important;border:none!important;border-radius:0!important;width:100%!important;max-width:none!important}
   }`;
 
 // ?store={code}[&role=admin] — 가맹점(멀티테넌트) 모드
@@ -68,8 +89,7 @@ function readStoreParams(){
 
 function buildStoreLinks(code){
   const base=(typeof window!=="undefined" ? window.location.origin+window.location.pathname : "");
-  const q=`?store=${encodeURIComponent(code)}`;
-  return { guest: base+q, admin: base+q+"&role=admin" };
+  return { guest: storeGuestUrl(code, base), admin: storeAdminUrl(code, base) };
 }
 
 async function copyText(text){
@@ -176,45 +196,6 @@ occupancy 두 축 (중요):
 - workflows.steps와 states.list 이름은 설명에 나온 한국어 단계 이름을 그대로 쓴다(영어 단계명 금지).
 - op은 다음만: truthy,falsy,eq,neq,gte,lte,in / then.op은 set,multiply,increment,filter,emit,sort,boost.
 - YAML만 출력. 코드펜스(\`\`\`)나 설명 없이 순수 YAML만.`;
-
-/* ── 아주 작은 YAML 파서 (이 스키마 전용, 결정론적) ── */
-function parseYaml(text){
-  const lines=text.replace(/\r/g,"").split("\n").filter(l=>l.trim()&&!l.trim().startsWith("#"));
-  const root={};const stack=[{indent:-1,node:root,key:null}];
-  const scalar=v=>{v=v.trim();if(v==="")return "";
-    if(/^\[.*\]$/.test(v))return v.slice(1,-1).split(",").map(s=>s.trim()).filter(Boolean);
-    if(/^\{.*\}$/.test(v)){const o={};v.slice(1,-1).split(",").forEach(p=>{const i=p.indexOf(":");if(i>0)o[p.slice(0,i).trim()]=scalar(p.slice(i+1));});return o;}
-    if(/^-?\d+(\.\d+)?$/.test(v))return +v;
-    if(v==="true")return true;if(v==="false")return false;
-    return v.replace(/^["']|["']$/g,"");};
-  for(const raw of lines){
-    const indent=raw.match(/^ */)[0].length;
-    let line=raw.trim();
-    while(stack.length>1&&indent<=stack[stack.length-1].indent)stack.pop();
-    const parent=stack[stack.length-1].node;
-    if(line.startsWith("- ")){
-      line=line.slice(2).trim();
-      if(!Array.isArray(parent._arr)) parent._arr=[];
-      const ci=line.indexOf(": ");
-      if(line.startsWith("{")||(!line.includes(":"))){parent._arr.push(scalar(line));}
-      else{const item={};parent._arr.push(item);
-        const k=line.slice(0,line.indexOf(":")).trim();const v=line.slice(line.indexOf(":")+1);
-        item[k]=v.trim()===""?{}:scalar(v);
-        stack.push({indent,node:item,key:null});
-        if(v.trim()==="")stack.push({indent:indent+1,node:item[k],key:k});
-      }
-      continue;
-    }
-    const ci=line.indexOf(":");
-    if(ci<0)continue;
-    const key=line.slice(0,ci).trim();const val=line.slice(ci+1);
-    if(val.trim()===""){const node={};parent[key]=node;stack.push({indent,node,key});}
-    else parent[key]=scalar(val);
-  }
-  // _arr 정리: 배열을 가진 노드를 배열로 승격
-  const fix=n=>{if(n&&typeof n==="object"){if(n._arr){const a=n._arr.map(fix);return a;}for(const k in n)n[k]=fix(n[k]);}return n;};
-  return fix(root);
-}
 
 /* ══════════════════════════════════════════════
    VALIDATION ENGINE — 결정론적. AI 판단 없음.
@@ -450,6 +431,7 @@ function StudioApp({ boot, repo, storeCtx }){
   const [localScreen,setLocalScreen]=useState(()=> ["design","user","admin"].includes(boot?.screen) ? boot.screen : "design");      // design | user | admin
   const [localBookings,setLocalBookings]=useState(()=>Array.isArray(boot?.bookings)?boot.bookings:[]);          // Runtime Store — 실제 예약/신청 건
   const [localCfgOverride,setLocalCfgOverride]=useState(()=> (boot?.cfgOverride&&typeof boot.cfgOverride==="object") ? boot.cfgOverride : {});    // 관리자가 수정한 Configuration 값
+  const [localBlockedSlots,setLocalBlockedSlots]=useState(()=>Array.isArray(boot?.blockedSlots)?boot.blockedSlots:[]);   // 관리자가 막은 날짜·요일·시간대
   const [advanced,setAdvanced]=useState(()=>boot?.advanced===true);
   const [pick,setPick]=useState(()=> (boot?.pick&&typeof boot.pick==="object") ? boot.pick : {});   // 사용자 화면에서 채운 입력값(새로고침에도 유지)
   const [userView,setUserView]=useState(()=> boot?.userView==="mine" ? "mine" : "book");
@@ -461,6 +443,7 @@ function StudioApp({ boot, repo, storeCtx }){
   const setScreen = ext ? ext.setScreen : setLocalScreen;
   const bookings = ext ? ext.bookings : localBookings;
   const cfgOverride = ext ? ext.cfgOverride : localCfgOverride;
+  const blockedSlots = ext ? (ext.blockedSlots||[]) : localBlockedSlots;
   // ── 가맹점 개설 UI 상태 ──
   const [storePanel,setStorePanel]=useState(false);        // 가맹점 패널(모달) 열림
   const [storePanelMsg,setStorePanelMsg]=useState("");
@@ -469,12 +452,56 @@ function StudioApp({ boot, repo, storeCtx }){
   const lastSavedRef=useRef("");
   const extSkipRef=useRef(true);
 
-  function addBooking(b){
+  async function addBooking(b){
     if(ext) return ext.addBooking(b);
-    setLocalBookings(list=>[...list,{...b,id:(b.kind==="block"?"B":"R")+String(1001+list.length),createdAt:Date.now(),status:b.status||"확정"}]);
+    const candidate={...b,id:(b.kind==="block"?"B":"R")+String(1001+localBookings.length),createdAt:Date.now(),status:normalizeStatus(b.status)||"확정"};
+    const check=validateBookingCandidate(localBookings,localBlockedSlots,candidate,{now:candidate.createdAt});
+    if(!check.ok) throw new Error(check.message);
+    setLocalBookings(list=>[...list,candidate]);
+    return candidate;
   }
-  function updateBooking(id,patch){ if(ext) return ext.updateBooking(id,patch); setLocalBookings(list=>list.map(b=>b.id===id?{...b,...patch}:b)); }
+  async function updateBooking(id,patch){
+    if(ext) return ext.updateBooking(id,patch);
+    const cur=localBookings.find(b=>b.id===id);
+    if(!cur) throw new Error("예약을 찾을 수 없어요.");
+    const clean={...patch}; if("status" in clean) clean.status=normalizeStatus(clean.status);
+    const updated={...cur,...clean};
+    const touches=Object.keys(clean).some(k=>k!=="status");
+    if(!isCancelledStatus(updated.status) && updated.kind!=="block" && touches){
+      const check=validateBookingCandidate(localBookings,localBlockedSlots,updated,{now:Date.now(),ignoreId:id});
+      if(!check.ok) throw new Error(check.message);
+    }
+    setLocalBookings(list=>list.map(b=>b.id===id?{...b,...clean}:b));
+    return updated;
+  }
   function updateConfig(key,val){ if(ext) return ext.updateConfig(key,val); setLocalCfgOverride(o=>({...o,[key]:val})); }
+  async function addBlockedSlot(input){
+    if(ext) return ext.addBlockedSlot(input);
+    const slot=buildBlockedSlot(input,{now:Date.now(),existing:localBlockedSlots});
+    setLocalBlockedSlots(list=>[...list,slot]);
+    return slot;
+  }
+  async function removeBlockedSlot(id){
+    if(ext) return ext.removeBlockedSlot(id);
+    setLocalBlockedSlots(list=>list.filter(s=>s.id!==id));
+    return true;
+  }
+  async function applyBlockedSlots(next){
+    if(ext) return ext.applyBlockedSlots(next);
+    setLocalBlockedSlots(Array.isArray(next)?next:[]);
+    return true;
+  }
+  async function applyRulePlan(plan){
+    const next=plan&&plan.next; if(!next) return false;
+    if(typeof next.yaml==="string") setYaml(next.yaml);
+    if(ext){
+      await ext.applyRuleState({yaml:next.yaml,cfgOverride:next.cfgOverride});
+    } else {
+      if(next.cfgOverride&&typeof next.cfgOverride==="object") setLocalCfgOverride(next.cfgOverride);
+    }
+    if(Array.isArray(next.blockedSlots)) await applyBlockedSlots(next.blockedSlots);
+    return true;
+  }
 
   const model=useMemo(()=>{try{return yaml?parseYaml(yaml):null;}catch(e){return null;}},[yaml]);
   const env=model?.environment||null;
@@ -495,11 +522,11 @@ function StudioApp({ boot, repo, storeCtx }){
   useEffect(()=>{
     if(extRef.current) return;
     try{
-      const st={v:2,text,yaml,screen:localScreen,bookings:localBookings,cfgOverride:localCfgOverride,suggestions,drafts,advanced,pick,userView};
+      const st={v:2,text,yaml,screen:localScreen,bookings:localBookings,cfgOverride:localCfgOverride,blockedSlots:localBlockedSlots,suggestions,drafts,advanced,pick,userView};
       window.localStorage.setItem(STORAGE_KEY,JSON.stringify(st));
       setSavedAt(new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
     }catch(_){}
-  },[text,yaml,localScreen,localBookings,localCfgOverride,suggestions,drafts,advanced,pick,userView]);
+  },[text,yaml,localScreen,localBookings,localCfgOverride,localBlockedSlots,suggestions,drafts,advanced,pick,userView]);
 
   // 가맹점 모드(점주가 설계 수정): 바뀐 설계를 가맹점 저장소에 저장하도록 StoreApp에 알린다.
   useEffect(()=>{
@@ -532,7 +559,7 @@ function StudioApp({ boot, repo, storeCtx }){
     const t=setTimeout(()=>setNotice(""),7000); return ()=>clearTimeout(t);
   },[boot]);
 
-  function buildStateObj(){ return {v:2,text,yaml,screen,bookings,cfgOverride,suggestions,drafts,advanced,pick,userView}; }
+  function buildStateObj(){ return {v:2,text,yaml,screen,bookings,cfgOverride,blockedSlots,suggestions,drafts,advanced,pick,userView}; }
   function copyShareLink(){
     try{
       const url=window.location.origin+window.location.pathname+"#state="+encodeState(buildStateObj());
@@ -561,6 +588,7 @@ function StudioApp({ boot, repo, storeCtx }){
     if(["design","user","admin"].includes(st.screen)) setLocalScreen(st.screen);
     if(Array.isArray(st.bookings)) setLocalBookings(st.bookings);
     if(st.cfgOverride&&typeof st.cfgOverride==="object") setLocalCfgOverride(st.cfgOverride);
+    if(Array.isArray(st.blockedSlots)) setLocalBlockedSlots(st.blockedSlots);
     if(Array.isArray(st.suggestions)) setSuggestions(st.suggestions);
     if(st.drafts&&typeof st.drafts==="object") setDrafts(st.drafts);
     if(typeof st.advanced==="boolean") setAdvanced(st.advanced);
@@ -581,7 +609,7 @@ function StudioApp({ boot, repo, storeCtx }){
     try{ window.localStorage.removeItem(STORAGE_KEY); }catch(_){}
     try{ window.history.replaceState(null,"",window.location.pathname+window.location.search); }catch(_){}
     setText(EXAMPLES["병원"]); setYaml(""); setBusy(false); setErr(""); setSuggestions([]); setDrafts({}); setFilling(null); setReco(null);
-    setLocalScreen("design"); setLocalBookings([]); setLocalCfgOverride({}); setAdvanced(false); setPick({}); setUserView("book"); setShareUrl(""); setActiveStore(null); lastSavedRef.current=""; setStoreSavedAt(""); setStorePanelMsg(""); setNotice("처음 상태로 되돌렸어요.");
+    setLocalScreen("design"); setLocalBookings([]); setLocalCfgOverride({}); setLocalBlockedSlots([]); setAdvanced(false); setPick({}); setUserView("book"); setShareUrl(""); setActiveStore(null); lastSavedRef.current=""; setStoreSavedAt(""); setStorePanelMsg(""); setNotice("처음 상태로 되돌렸어요.");
   }
 
   async function refreshSuggestions(dsl){
@@ -674,8 +702,10 @@ function StudioApp({ boot, repo, storeCtx }){
       )}
 
       {/* 사용자/관리자 화면 (가맹점 모드에서는 StoreApp이 전용 화면을 그린다) */}
-      {!ext && screen==="user" && nenv && <div className="es-wrap"><UserScreen nenv={nenv} bookings={bookings} addBooking={addBooking} updateBooking={updateBooking} pick={pick} setPick={setPick} view={userView} setView={setUserView}/></div>}
-      {!ext && screen==="admin" && nenv && <div className="es-wrap"><AdminScreen nenv={nenv} bookings={bookings} updateBooking={updateBooking} addBooking={addBooking} updateConfig={updateConfig}/></div>}
+      {!ext && screen==="user" && nenv && <div className="es-wrap"><UserScreen nenv={nenv} bookings={bookings} blockedSlots={blockedSlots} addBooking={addBooking} updateBooking={updateBooking} pick={pick} setPick={setPick} view={userView} setView={setUserView}/></div>}
+      {!ext && screen==="admin" && nenv && <div className="es-wrap"><AdminScreen nenv={nenv} bookings={bookings} blockedSlots={blockedSlots} updateBooking={updateBooking} addBooking={addBooking} updateConfig={updateConfig}
+        yaml={yaml} cfgOverride={cfgOverride} applyRulePlan={applyRulePlan} addBlockedSlot={addBlockedSlot} removeBlockedSlot={removeBlockedSlot}
+        storeCode={activeStore?.code||""} storeName={activeStore?.name||nenv?.meta?.name||""} storeAddress={""}/></div>}
 
       {screen==="design" && 
 
@@ -1078,6 +1108,10 @@ function FranchisePanel({repo, defaultName, activeStore, initialText, initialYam
               </div>
             ))}
             <div style={{fontSize:11,color:C.muted,lineHeight:1.55}}>손님 링크는 예약 화면만 보이고, 관리자 링크는 PIN 확인 후 관리자 화면이 열립니다. 설계를 수정하면 이 가맹점에 자동 저장됩니다.</div>
+            <div data-testid="franchise-qr" style={{marginTop:11,display:"flex",gap:12,alignItems:"center",flexWrap:"wrap",background:"#fff",borderRadius:10,padding:"10px 11px"}}>
+              <img src={qrSvgDataUrl(links.guest,{border:3,title:`${activeStore.name||activeStore.code} 예약 QR`})} width={88} height={88} alt="손님용 예약 QR 코드" style={{display:"block",flex:"0 0 auto",borderRadius:6}}/>
+              <div style={{fontSize:11.5,color:C.muted,lineHeight:1.55,minWidth:0,flex:"1 1 150px"}}>이 QR을 인쇄해 가게에 붙이면 손님이 바로 예약할 수 있어요. <b style={{color:C.emD}}>PNG 다운로드·인쇄 카드</b>는 점주 관리자 화면의 <b style={{color:C.emD}}>QR 코드</b> 탭에 있어요.</div>
+            </div>
           </div>
         )}
 
@@ -1137,6 +1171,11 @@ function StoreGuestHeader({store}){
     <span data-testid="store-code-badge" style={{fontFamily:MONO,fontSize:11,padding:"3px 9px",borderRadius:99,background:C.emL,color:C.emD,fontWeight:700}}>가맹점 {store.code}</span>
     <span style={{marginLeft:"auto",fontSize:11,color:C.faint}}>온라인 예약</span>
   </div>;
+}
+
+function bookingErrorMessage(e, fallbackPrefix){
+  if(e && ["SLOT_BLOCKED","DUPLICATE_SLOT","CAPACITY_EXCEEDED"].includes(e.code)) return e.message;
+  return `${fallbackPrefix||"저장"} 실패: ${e?.message||String(e)}`;
 }
 
 function StoreApp({code, role, repo}){
@@ -1206,6 +1245,18 @@ function StoreApp({code, role, repo}){
     }finally{ setAuthBusy(false); }
   }
 
+  // 저장소 응답(가맹점 전체)을 화면 상태에 합칩니다. 응답에 예약 목록이 비어 있으면 기존 목록을 유지합니다.
+  const applyStoreUpdate=(updated)=>{
+    if(!updated || !mountedRef.current) return;
+    setStore(s=>{
+      if(!s) return updated;
+      const merged={...s, ...updated};
+      if((!Array.isArray(updated.bookings) || updated.bookings.length===0) && (s.bookings||[]).length>0) merged.bookings=s.bookings;
+      if(!Array.isArray(updated.blockedSlots)) merged.blockedSlots=s.blockedSlots||[];
+      return merged;
+    });
+  };
+
   const addBooking=async(b)=>{
     try{
       const created=await repo.addBooking(code, b);
@@ -1215,7 +1266,7 @@ function StoreApp({code, role, repo}){
         return {...s, bookings:[...list, created]};
       });
       return created;
-    }catch(e){ if(mountedRef.current) setToast("예약 저장 실패: "+(e?.message||e)); return null; }
+    }catch(e){ if(mountedRef.current) setToast(bookingErrorMessage(e,"예약")); throw e; }
   };
 
   const updateBooking=async(id, patch, opts={})=>{
@@ -1223,7 +1274,7 @@ function StoreApp({code, role, repo}){
       const u=await repo.updateBooking(code, id, patch, { pin: opts.pin!==undefined ? opts.pin : pin });
       if(mountedRef.current) setStore(s=> s ? {...s, bookings:(s.bookings||[]).map(b=>b.id===id ? {...b, ...u} : b)} : s);
       return u;
-    }catch(e){ if(mountedRef.current) setToast("변경 저장 실패: "+(e?.message||e)); return null; }
+    }catch(e){ if(mountedRef.current) setToast(bookingErrorMessage(e,"변경")); throw e; }
   };
 
   const updateConfig=async(key, val)=>{
@@ -1232,9 +1283,59 @@ function StoreApp({code, role, repo}){
     setStore(s=> s ? {...s, state:nextState} : s);
     try{
       const updated=await repo.updateStore(code, { pin, patch:{ state:nextState } });
-      if(mountedRef.current) setStore(updated);
+      applyStoreUpdate(updated);
       setSaveLabel("요금 설정 저장됨 · "+new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
     }catch(e){ setToast("설정 저장 실패: "+(e?.message||e)); refresh(true); }
+  };
+
+  const applyRuleState=async({yaml,cfgOverride})=>{
+    if(!store) return;
+    const nextState={...(store.state||{}), ...(typeof yaml==="string"?{yaml}:{}), ...(cfgOverride&&typeof cfgOverride==="object"?{cfgOverride}:{})};
+    setStore(s=> s ? {...s, state:nextState} : s);
+    try{
+      const updated=await repo.updateStore(code, { pin, patch:{ state:nextState } });
+      applyStoreUpdate(updated);
+      setSaveLabel("설계·규칙 저장됨 · "+new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+    }catch(e){ setToast("규칙 저장 실패: "+(e?.message||e)); refresh(true); throw e; }
+  };
+
+  const updateAddress=async(address)=>{
+    try{
+      const updated=await repo.updateStore(code, { pin, patch:{ address } });
+      applyStoreUpdate(updated);
+      setSaveLabel("주소 저장됨 · "+new Date().toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+    }catch(e){ setToast("주소 저장 실패: "+(e?.message||e)); }
+  };
+
+  const addBlockedSlot=async(input)=>{
+    try{
+      const updated=await repo.addBlockedSlot(code, input, { pin });
+      applyStoreUpdate(updated);
+      return updated;
+    }catch(e){ setToast(bookingErrorMessage(e,"휴무 저장")); throw e; }
+  };
+
+  const removeBlockedSlot=async(id)=>{
+    try{
+      const updated=await repo.removeBlockedSlot(code, id, { pin });
+      applyStoreUpdate(updated);
+      return updated;
+    }catch(e){ setToast(bookingErrorMessage(e,"휴무 해제")); throw e; }
+  };
+
+  const applyBlockedSlots=async(nextList)=>{
+    try{
+      const updated=await repo.updateStore(code, { pin, patch:{ blockedSlots: nextList } });
+      applyStoreUpdate(updated);
+      return updated;
+    }catch(e){ setToast(bookingErrorMessage(e,"휴무 저장")); throw e; }
+  };
+
+  const applyRulePlan=async(plan)=>{
+    const next=plan&&plan.next; if(!next) return false;
+    await applyRuleState({yaml:next.yaml,cfgOverride:next.cfgOverride});
+    if(Array.isArray(next.blockedSlots)) await applyBlockedSlots(next.blockedSlots);
+    return true;
   };
 
   const persistState=(st)=>{
@@ -1282,7 +1383,7 @@ function StoreApp({code, role, repo}){
         {toast && <div style={{maxWidth:440,margin:"0 auto 10px",background:C.warnL,color:C.warn,fontSize:12.5,padding:"8px 12px",borderRadius:9}}>{toast}</div>}
         {!nenv
           ? <StoreMessageInline message="이 매장의 예약 화면이 아직 준비되지 않았어요."/>
-          : <UserScreen nenv={nenv} bookings={store.bookings||[]} addBooking={addBooking}
+          : <UserScreen nenv={nenv} bookings={store.bookings||[]} blockedSlots={store.blockedSlots||[]} addBooking={addBooking}
               updateBooking={(id,patch)=>updateBooking(id,patch,{})} pick={pick} setPick={setPick} view={view} setView={setView}
               footerText={`${prettyName(store.name||store.code)} · 가맹점 코드 ${store.code}`}/>}
       </div>
@@ -1314,15 +1415,18 @@ function StoreApp({code, role, repo}){
       screen: "design",
       setScreen: (s)=>{ if(s==="admin") exitDesign(); else if(s==="user") setScreen("preview"); else setScreen(s); },
       bookings: store.bookings||[],
+      blockedSlots: store.blockedSlots||[],
       addBooking: addBooking,
       updateBooking: (id,patch)=>updateBooking(id,patch,{pin}),
       cfgOverride: st.cfgOverride||{},
       updateConfig: (k,v)=>updateConfig(k,v),
+      applyRuleState,
+      applyBlockedSlots,
       onPersist: persistState,
       onExit: exitDesign,
       saveLabel: saveLabel,
     };
-    return <StudioApp key={store.code} boot={{text: st.text||"", yaml: st.yaml||"", cfgOverride: st.cfgOverride||{}, screen:"design"}} repo={repo} storeCtx={ctx}/>;
+    return <StudioApp key={store.code} boot={{text: st.text||"", yaml: st.yaml||"", cfgOverride: st.cfgOverride||{}, blockedSlots: store.blockedSlots||[], screen:"design"}} repo={repo} storeCtx={ctx}/>;
   }
 
   // ── 점주용 관리자: 손님 화면 미리보기 ──
@@ -1339,7 +1443,7 @@ function StoreApp({code, role, repo}){
       <div className="es-wrap">
         {!nenv
           ? <StoreMessageInline message="이 매장의 예약 화면이 아직 준비되지 않았어요."/>
-          : <UserScreen nenv={nenv} bookings={store.bookings||[]} addBooking={addBooking}
+          : <UserScreen nenv={nenv} bookings={store.bookings||[]} blockedSlots={store.blockedSlots||[]} addBooking={addBooking}
               updateBooking={(id,patch)=>updateBooking(id,patch,{pin})} pick={pick} setPick={setPick} view={view} setView={setView}
               footerText={`${prettyName(store.name||store.code)} · 가맹점 코드 ${store.code}`}/>}
       </div>
@@ -1366,7 +1470,10 @@ function StoreApp({code, role, repo}){
       <div style={{fontSize:12,color:C.muted,marginBottom:8,lineHeight:1.55}}>여기서 바꾼 예약 상태·요금 설정은 손님용 링크(<b style={{fontFamily:MONO}}>?store={store.code}</b>)에 바로 반영됩니다.</div>
       {!nenv
         ? <StoreMessageInline message="이 매장의 환경 설계를 읽을 수 없어요. '설계 수정'에서 YAML을 확인해 주세요."/>
-        : <AdminScreen nenv={nenv} bookings={store.bookings||[]} updateBooking={(id,patch)=>updateBooking(id,patch,{pin})} addBooking={addBooking} updateConfig={updateConfig}/>}
+        : <AdminScreen nenv={nenv} bookings={store.bookings||[]} blockedSlots={store.blockedSlots||[]} updateBooking={(id,patch)=>updateBooking(id,patch,{pin})} addBooking={addBooking} updateConfig={updateConfig}
+            yaml={(store.state||{}).yaml||""} cfgOverride={(store.state||{}).cfgOverride||{}} applyRulePlan={applyRulePlan}
+            addBlockedSlot={addBlockedSlot} removeBlockedSlot={removeBlockedSlot}
+            storeCode={store.code} storeName={store.name} storeAddress={store.address||""} onAddressSave={updateAddress}/>}
     </div>
   </div>;
 }
@@ -1379,33 +1486,63 @@ function StoreApp({code, role, repo}){
    USER SCREEN — 완성된 DSL(정규화본)로 실제 예약/신청. 결과는 Runtime Store에 저장.
    점유 겹침은 진짜로 검사한다(이미 예약된 슬롯은 막힘).
    ══════════════════════════════════════════════ */
-function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,setView,footerText}){
+function UserScreen({nenv,bookings,blockedSlots=[],addBooking,updateBooking,pick,setPick,view,setView,footerText}){
   const kind=nenv.kind;                 // slot | day | range | none | approval
   const res=nenv.resources[0];
   const cfg=nenv.configuration||{};
   const spec=nenv.priceSpec||null;
   const [doneState,setDoneState]=useState(null);   // {msg, quote}
+  const [editingId,setEditingId]=useState(null);   // 예약 변경 중인 예약 번호
+  const [opErr,setOpErr]=useState("");
+  const [mineQuery,setMineQuery]=useState("");
   const myBookings=bookings.filter(b=>b.kind!=="block");
   const labelOf=s=>prettyLabel(s,"예약 대상");
 
-  // 내 예약 목록 화면 (취소 가능 + 결제 금액)
-  const MineView=()=>(
-    <div style={{marginTop:4}}>
+  async function cancelBooking(id){
+    setOpErr("");
+    try{ await updateBooking(id,{status:"취소"}); }
+    catch(e){ setOpErr(e?.message||"취소하지 못했어요."); }
+  }
+  async function saveEditedBooking(id,patch){
+    setOpErr("");
+    try{ await updateBooking(id,patch); setEditingId(null); }
+    catch(e){ setOpErr(e?.message||"변경하지 못했어요."); throw e; }
+  }
+
+  // 내 예약 목록 화면 (취소·변경 가능 + 결제 금액)
+  const MineView=()=>{
+    const q=mineQuery.trim().toLowerCase();
+    const shown=myBookings.filter(b=>{
+      if(!q) return true;
+      const hay=[b.id,b.target,b.slotKey,...bookingInputLines(b),JSON.stringify(b.detail||{}),JSON.stringify(b.inputs||{})].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+    return <div style={{marginTop:4}}>
+      {opErr && <div data-testid="user-error" style={{fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 11px",borderRadius:9,marginBottom:10,lineHeight:1.5}}>{opErr}</div>}
+      {myBookings.length>1 && <input value={mineQuery} onChange={e=>setMineQuery(e.target.value)} placeholder="예약 번호·연락처로 찾기" aria-label="예약 번호 또는 연락처로 찾기" style={{width:"100%",padding:"9px 11px",borderRadius:9,border:`1px solid ${C.line}`,fontSize:12.5,marginBottom:10,background:"#fff",color:C.ink}}/>}
       {myBookings.length===0
         ? <div style={{fontSize:13,color:C.faint,textAlign:"center",padding:"30px 0"}}>아직 예약이 없습니다.</div>
-        : myBookings.map(b=>{
+        : shown.length===0
+          ? <div style={{fontSize:12.5,color:C.faint,textAlign:"center",padding:"20px 0"}}>조건에 맞는 예약이 없습니다.</div>
+          : shown.map(b=>{
             const cc=canCancel(b,cfg);
-            const cancelled=b.status==="취소";
+            const cancelled=isCancelledStatus(b.status);
             const inputs=bookingInputLines(b);
+            const editing=editingId===b.id;
             return <div key={b.id} style={{border:`1px solid ${C.line}`,borderRadius:12,padding:"13px 15px",marginBottom:10,opacity:cancelled?.55:1}}>
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                 <div style={{minWidth:0}}>
                   <div style={{fontSize:14,fontWeight:700,overflowWrap:"anywhere"}}>{labelOf(b.target)}{b.slotKey?` · ${b.slotKey}`:""}</div>
                   <div style={{fontSize:11.5,color:C.faint,marginTop:2}}>{b.id} · {cancelled?"취소됨":prettyState(b.status)}</div>
                 </div>
-                {!cancelled && (cc.allowed
-                  ? <button onClick={()=>updateBooking(b.id,{status:"취소"})} style={{fontSize:12.5,padding:"7px 13px",borderRadius:8,border:`1px solid ${C.warn}55`,background:"#fff",color:C.warn,fontWeight:600,cursor:"pointer"}}>취소하기</button>
-                  : <span style={{fontSize:11,color:C.faint,textAlign:"right",maxWidth:150}}>취소 불가</span>)}
+                {!cancelled && <div style={{display:"flex",gap:6,flexWrap:"wrap",justifyContent:"flex-end"}}>
+                  {cc.allowed
+                    ? <>
+                        <button data-testid={`mine-edit-${b.id}`} onClick={()=>{ setOpErr(""); setEditingId(editing?null:b.id); }} style={{fontSize:12.5,padding:"7px 13px",borderRadius:8,border:`1px solid ${C.ink}33`,background:"#fff",color:C.ink,fontWeight:600,cursor:"pointer"}}>{editing?"변경 닫기":"예약 변경"}</button>
+                        <button data-testid={`mine-cancel-${b.id}`} onClick={()=>cancelBooking(b.id)} style={{fontSize:12.5,padding:"7px 13px",borderRadius:8,border:`1px solid ${C.warn}55`,background:"#fff",color:C.warn,fontWeight:600,cursor:"pointer"}}>취소하기</button>
+                      </>
+                    : <span style={{fontSize:11,color:C.faint,textAlign:"right",maxWidth:150}}>취소 불가</span>}
+                </div>}
               </div>
               {inputs.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:5,overflowWrap:"anywhere"}}>{inputs.join(" · ")}</div>}
               {b.quote && <div style={{fontSize:12.5,color:C.emD,fontWeight:700,marginTop:6}}>결제 금액 {formatWon(b.quote.finalAmount)}</div>}
@@ -1413,27 +1550,32 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
               {!cancelled && cc.deadlineText && <div style={{fontSize:11.5,color:cc.allowed?C.emD:C.warn,marginTop:8,padding:"7px 10px",background:cc.allowed?C.emL:C.warnL,borderRadius:8,lineHeight:1.5}}>
                 {cc.allowed?`✓ ${cc.deadlineText}`:`✕ ${cc.reason}`}
               </div>}
+              {editing && <BookingEditForm booking={b} nenv={nenv} bookings={bookings} blockedSlots={blockedSlots} onSave={saveEditedBooking} onCancel={()=>setEditingId(null)}/>}
             </div>;
           })}
-    </div>
-  );
+    </div>;
+  };
 
   if(kind==="approval"){
     const ent=nenv.entities[0]||nenv.relationships[0];
     const entFields=(ent?.fields||[]).filter(f=>!/^id$/i.test(f.key)&&!RAW_TYPES.has(String(f.key).toLowerCase())&&fieldLabel(f));
     const approvalQuote=spec&&spec.basePrice!=null ? computeQuote(spec,{units:1,dates:null,inputs:{...pick,...(pick.inputs||{})}}) : null;
     return <ScreenFrame title={prettyName(nenv.meta.name)} sub="신청 화면" view={view} setView={setView} mineCount={myBookings.length} footer={footerText}>
-      {view==="mine" ? <MineView/> : doneState
+      {view==="mine" ? MineView() : doneState
         ? <Success msg={doneState.msg} quote={doneState.quote} onMore={()=>{setDoneState(null);setPick({});}} onMine={()=>{setDoneState(null);setView("mine");}}/>
         : <>
+          {opErr && <div data-testid="user-error" style={{fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 11px",borderRadius:9,marginBottom:10,lineHeight:1.5}}>{opErr}</div>}
           <ApprovalForm nenv={nenv} pick={pick} setPick={setPick}/>
           <RuleNotes cfg={cfg} spec={spec}/>
           {approvalQuote && <PriceBreakdown quote={approvalQuote} title="예상 금액"/>}
-          <button onClick={()=>{
+          <button onClick={async()=>{
+            setOpErr("");
             const label=prettyLabel((entFields[0]&&pick[entFields[0].key])||"신청","신청");
             const q=approvalQuote;
-            addBooking({kind:"approval",target:label,detail:{...pick},inputs:pick.inputs,when:Date.now(),status:(nenv.relationships[0]?.states?.list[0])||"제출됨",quote:q||undefined});
-            setDoneState({msg:"신청이 접수되었습니다.",quote:q||null});
+            try{
+              await addBooking({kind:"approval",target:label,detail:{...pick},inputs:pick.inputs,when:Date.now(),status:(nenv.relationships[0]?.states?.list[0])||"제출됨",quote:q||undefined});
+              setDoneState({msg:"신청이 접수되었습니다.",quote:q||null});
+            }catch(e){ setOpErr(e?.message||"신청하지 못했어요."); }
           }} style={btnMain}>제출하기</button>
         </>}
     </ScreenFrame>;
@@ -1441,13 +1583,14 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
 
   // 예약형 — 이미 예약된 것 + 관리자 차단(block) 계산 (Runtime에서)
   const taken=(targetLabel,slotKey)=>bookings.some(b=>{
-    if(b.status==="취소") return false;
+    if(isCancelledStatus(b.status)) return false;
     if(b.target!==targetLabel && b.target!=="__ALL__") return false;
     if(b.kind==="block" && b.blockFrom){
       return slotKey>=b.blockFrom && slotKey<=b.blockTo;
     }
     return b.slotKey===slotKey;
   });
+  const isDayBlocked=(ts,time)=> ts!=null && !!blockedSlotOnDate(blockedSlots, ts, {time:time||null, now:Date.now()});
 
   const resources=nenv.resources;
   const multi=resources.length>1;
@@ -1476,7 +1619,7 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
   const quote = spec && spec.basePrice!=null ? computeQuote(spec,{units:quoteUnits,dates:quoteDates,inputs:pick.inputs||{}}) : null;
 
   return <ScreenFrame title={prettyName(nenv.meta.name)} sub="예약 화면" view={view} setView={setView} mineCount={myBookings.length} footer={footerText}>
-    {view==="mine" ? <MineView/> : doneState
+    {view==="mine" ? MineView() : doneState
       ? <Success msg={doneState.msg} quote={doneState.quote} onMore={()=>{setDoneState(null);setPick({});}} onMine={()=>{setDoneState(null);setView("mine");}}/>
       : <>
         {/* 0단계: 시설 선택 (자원이 여러 종류일 때만) */}
@@ -1501,30 +1644,30 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
         {/* slot: 날짜 + 시간 */}
         {pick.target && unit==="slot" && <>
           <Label>날짜를 선택하세요</Label>
-          <DatePick pick={pick} setPick={setPick} field="date"/>
+          <DatePick pick={pick} setPick={setPick} field="date" taken={(lbl,ts)=> isDayBlocked(ts, pick.time)}/>
           {pick.date && <>
             <Label>시간을 선택하세요</Label>
             <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:7,marginBottom:8}}>
               {genTimeSlots(cfg).map((t,i)=>{
                 const key=`${pick.date} ${t}`;
-                const isTaken=taken(pick.target,key);
+                const isTaken=taken(pick.target,key) || isDayBlocked(pick.dateTs,t);
                 return <button key={i} disabled={isTaken} onClick={()=>setPick(pp=>({...pp,time:t,slotKey:key}))} style={{padding:"9px 0",borderRadius:9,border:`1px solid ${pick.time===t?C.em:C.line}`,background:isTaken?C.lineSoft:pick.time===t?C.em:"#fff",color:isTaken?C.faint:pick.time===t?"#fff":C.ink,fontSize:12.5,fontWeight:600,cursor:isTaken?"not-allowed":"pointer",textDecoration:isTaken?"line-through":"none"}}>{t}</button>;
               })}
             </div>
-            <div style={{fontSize:11,color:C.faint,marginBottom:6}}>회색은 이미 예약된 시간입니다</div>
+            <div style={{fontSize:11,color:C.faint,marginBottom:6}}>회색은 이미 예약되었거나 휴무·차단된 시간입니다</div>
           </>}
         </>}
 
         {/* day: 날짜 하나 */}
         {pick.target && unit==="day" && <>
           <Label>날짜를 선택하세요</Label>
-          <DatePick pick={pick} setPick={setPick} field="date" taken={alloc==="exclusive"?(d=>taken(pick.target,d)):null}/>
+          <DatePick pick={pick} setPick={setPick} field="date" taken={(d,ts)=> (alloc==="exclusive" && taken(pick.target,d)) || isDayBlocked(ts)}/>
         </>}
 
         {/* range: 체크인 ~ 체크아웃 */}
         {pick.target && unit==="range" && <>
           <Label>{pick.checkIn?"체크아웃 날짜를 선택하세요":"체크인 날짜를 선택하세요"}</Label>
-          <RangePick pick={pick} setPick={setPick}/>
+          <RangePick pick={pick} setPick={setPick} isDisabled={ts=>isDayBlocked(ts)}/>
           {pick.checkIn && pick.checkOut && <div style={{marginTop:8,padding:"10px 12px",background:C.emL,borderRadius:9}}>
             <div style={{fontSize:13,color:C.emD,fontWeight:700}}>{pick.checkIn} → {pick.checkOut} · {nights}박</div>
             {spec&&spec.basePrice!=null && <div style={{fontSize:12.5,color:C.emD,marginTop:2}}>{spec.unitLabel} {formatWon(spec.basePrice)} × {nights}{spec.unitShort}</div>}
@@ -1562,6 +1705,7 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
 
         <RuleNotes cfg={cfg} spec={spec}/>
         {quote && <PriceBreakdown quote={quote} title="요금 안내"/>}
+        {opErr && <div data-testid="user-error" style={{fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 11px",borderRadius:9,marginTop:10,lineHeight:1.5}}>{opErr}</div>}
 
         {(()=>{
           // 예약 완료 가능 여부
@@ -1571,7 +1715,8 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
           : unit==="range"? (pick.target && pick.checkIn && pick.checkOut)
           : (alloc==="quantity") ? true
           : !!pick.target;
-          const confirm=()=>{
+          const confirm=async()=>{
+            setOpErr("");
             let slotKey, when=Date.now(), extra={};
             if(unit==="slot"){ slotKey=`${pick.date} ${pick.time}`;
               const [h,m]=String(pick.time).split(":").map(Number); const d=new Date(pick.dateTs||Date.now()); d.setHours(h||0,m||0,0,0); when=d.getTime(); }
@@ -1580,8 +1725,12 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
             else { slotKey=`${pick.qty||1}개`; }
             const facility=multi?`${prettyLabel(selRes.label||selRes.id,"예약 대상")} · `:"";
             const q=quote;
-            addBooking({kind:unit,alloc,target:pick.target||selRes?.label,slotKey,facility:selRes?.label,detail:{...pick},inputs:pick.inputs,when,...extra,quote:q||undefined});
-            setDoneState({msg:`${facility}${prettyLabel(pick.target||selRes?.label||selRes?.id,"예약 대상")} · ${slotKey} 예약이 확정되었습니다.`,quote:q||null});
+            const payload={kind:unit,alloc,target:pick.target||selRes?.label,slotKey,facility:selRes?.label,detail:{...pick},inputs:pick.inputs,when,...extra,quote:q||undefined,capacity:selRes?.capacity!=null?selRes.capacity:1};
+            if(alloc==="quantity" && unit==="none") payload.qty=Math.max(1,+(pick.qty||1));
+            try{
+              await addBooking(payload);
+              setDoneState({msg:`${facility}${prettyLabel(pick.target||selRes?.label||selRes?.id,"예약 대상")} · ${slotKey} 예약이 확정되었습니다.`,quote:q||null});
+            }catch(e){ setOpErr(e?.message||"예약하지 못했어요."); }
           };
           return <button disabled={!ready} onClick={confirm} style={{...btnMain,background:!ready?C.lineSoft:C.em,color:!ready?C.faint:"#fff",cursor:ready?"pointer":"default"}}>예약하기</button>;
         })()}
@@ -1594,14 +1743,31 @@ function UserScreen({nenv,bookings,addBooking,updateBooking,pick,setPick,view,se
    원칙: 자원을 지우지 않고 '기간 차단'으로 비활성화. 차단은 Runtime의 block 예약(자원×기간 점유).
    그 기간에 걸친 기존 예약은 자동 취소하지 않고 관리자에게 경고로 보여준다.
    ══════════════════════════════════════════════ */
-function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
+function AdminScreen({nenv,bookings,blockedSlots=[],updateBooking,addBooking,updateConfig,yaml="",cfgOverride={},applyRulePlan,addBlockedSlot,removeBlockedSlot,storeCode="",storeName="",storeAddress="",onAddressSave}){
   const cfg=nenv.configuration||{};
   const spec=nenv.priceSpec||null;
-  const active=bookings.filter(b=>b.status!=="취소" && b.kind!=="block");
+  const active=bookings.filter(b=>!isCancelledStatus(b.status) && b.kind!=="block");
   const machine = nenv.resources[0]?.states || nenv.relationships[0]?.states || nenv.entities.find(e=>e.states)?.states;
   const nextStates = machine?machine.list:[];
   const [tab,setTab]=useState("bookings");
   const [blockFor,setBlockFor]=useState(null);   // 중지 설정 중인 자원 label
+  const [editingId,setEditingId]=useState(null); // 관리자 예약 변경 중인 번호
+  const [opErr,setOpErr]=useState("");
+  // 말로 규칙 수정
+  const [ruleText,setRuleText]=useState("");
+  const [rulePlan,setRulePlan]=useState(null);
+  const [ruleErr,setRuleErr]=useState("");
+  const [ruleOk,setRuleOk]=useState("");
+  const [ruleBusy,setRuleBusy]=useState(false);
+  // 휴무·차단 추가 폼
+  const [blockMode,setBlockMode]=useState("date");   // date | weekday
+  const [blockDate,setBlockDate]=useState("");
+  const [blockWeekday,setBlockWeekday]=useState("2");
+  const [blockTime,setBlockTime]=useState("");
+  const [blockReason,setBlockReason]=useState("");
+  const [blockErr,setBlockErr]=useState("");
+  const [blockMsg,setBlockMsg]=useState("");
+  const [blockBusy,setBlockBusy]=useState(false);
 
   const isLive=(k)=>{
     const s=k.toLowerCase();
@@ -1618,6 +1784,60 @@ function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
     return "실시간 반영";
   };
 
+  /* ── 말로 규칙 수정: 미리보기(Diff) → 적용/취소 ── */
+  function previewRule(text){
+    setRuleOk("");
+    const p=planRuleChange({yaml:yaml||"",cfgOverride:cfgOverride||{},blockedSlots:blockedSlots||[]}, text);
+    if(!p.ok){ setRulePlan(null); setRuleErr(p.message); return; }
+    if(p.noop){ setRulePlan(null); setRuleErr(p.message); return; }
+    setRuleErr("");
+    setRulePlan(p);
+  }
+  async function applyRule(){
+    if(!rulePlan || ruleBusy) return;
+    setRuleBusy(true); setRuleErr(""); setRuleOk("");
+    try{
+      await applyRulePlan(rulePlan);
+      setRulePlan(null); setRuleText("");
+      setRuleOk("규칙을 적용했어요. 손님 화면과 저장소에 반영됐어요.");
+    }catch(e){ setRuleErr(e?.message||"규칙을 적용하지 못했어요."); }
+    finally{ setRuleBusy(false); }
+  }
+  function cancelRulePreview(){ setRulePlan(null); setRuleErr(""); }
+
+  async function changeBooking(id,patch){
+    setOpErr("");
+    try{ await updateBooking(id,patch); return true; }
+    catch(e){ setOpErr(e?.message||"변경하지 못했어요."); return false; }
+  }
+  async function saveEditedBooking(id,patch){
+    setOpErr("");
+    await updateBooking(id,patch);
+    setEditingId(null);
+  }
+  async function submitBlockedSlot(){
+    if(blockBusy) return;
+    setBlockErr(""); setBlockMsg("");
+    if(blockMode==="date" && !blockDate){ setBlockErr("막을 날짜를 선택하세요."); return; }
+    setBlockBusy(true);
+    try{
+      const input=blockMode==="date"
+        ? { date:blockDate, time:blockTime||undefined, reason:blockReason }
+        : { weekday:Number(blockWeekday), time:blockTime||undefined, reason:blockReason };
+      await addBlockedSlot(input);
+      setBlockMsg("휴무·차단을 추가했어요.");
+      setBlockDate(""); setBlockReason("");
+    }catch(e){ setBlockErr(e?.message||"차단을 추가하지 못했어요."); }
+    finally{ setBlockBusy(false); }
+  }
+  async function removeBlocked(id){
+    setBlockErr(""); setBlockMsg("");
+    try{ await removeBlockedSlot(id); setBlockMsg("차단을 해제했어요."); }
+    catch(e){ setBlockErr(e?.message||"차단을 해제하지 못했어요."); }
+  }
+
+  const timeOptions=genTimeSlots(cfg);
+
   return <div>
     <div className="admin-head" style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,marginBottom:14,flexWrap:"wrap"}}>
       <div style={{minWidth:0,flex:"1 1 220px"}}>
@@ -1625,43 +1845,138 @@ function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
         <div style={{fontSize:22,fontWeight:700,lineHeight:1.25,wordBreak:"keep-all",overflowWrap:"anywhere"}}>{prettyName(nenv.meta.name)}</div>
       </div>
       <div className="admin-tabs" style={{display:"flex",gap:6,flexWrap:"wrap",minWidth:0}}>
-        {[["bookings",`예약/신청 (${active.length})`],["resources","자원"],["config","설정"]].map(([k,l])=>(
-          <button key={k} onClick={()=>setTab(k)} style={{fontSize:12.5,padding:"7px 13px",borderRadius:99,border:`1px solid ${tab===k?C.ink:C.line}`,background:tab===k?C.ink:"#fff",color:tab===k?"#fff":C.muted,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap"}}>{l}</button>
+        {[["bookings",`예약/신청 (${active.length})`],["block",`휴무·차단${blockedSlots.length?` (${blockedSlots.length})`:""}`],["resources","자원"],["config","설정"],["qr","QR 코드"]].map(([k,l])=>(
+          <button key={k} data-testid={`admin-tab-${k}`} onClick={()=>setTab(k)} style={{fontSize:12.5,padding:"7px 13px",borderRadius:99,border:`1px solid ${tab===k?C.ink:C.line}`,background:tab===k?C.ink:"#fff",color:tab===k?"#fff":C.muted,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap"}}>{l}</button>
         ))}
       </div>
     </div>
 
-    {tab==="bookings" && <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,overflow:"hidden"}}>
+    {/* 말로 규칙 수정하기 — 입력 → Diff 미리보기 → [적용]/[취소] */}
+    <div data-testid="rule-editor" style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:"14px 16px",marginBottom:14}}>
+      <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:4}}>
+        <span style={{fontSize:14,fontWeight:700}}>말로 규칙 수정하기</span>
+        <span style={{fontSize:11,color:C.ai,background:C.aiL,padding:"2px 8px",borderRadius:99,fontWeight:700}}>미리보기 후 적용</span>
+      </div>
+      <div style={{fontSize:12,color:C.muted,marginBottom:9,lineHeight:1.55}}>예시를 누르거나 문장을 입력하세요. 바뀌기 전 → 후를 먼저 보여 드리고, <b style={{color:C.ink}}>[적용]</b>을 눌러야 실제로 바뀝니다.</div>
+      <div className="rule-chips" style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:9}}>
+        {RULE_EXAMPLES.map((ex,i)=>(
+          <button key={ex} type="button" data-testid={`rule-chip-${i}`} onClick={()=>{ setRuleText(ex); previewRule(ex); }} style={{fontSize:12,padding:"5px 11px",borderRadius:99,border:`1px solid ${C.ai}44`,background:"#fff",color:C.ai,fontWeight:600,cursor:"pointer"}}>{ex}</button>
+        ))}
+      </div>
+      <form onSubmit={e=>{ e.preventDefault(); previewRule(ruleText); }} style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+        <input data-testid="rule-input" aria-label="말로 규칙 수정하기" value={ruleText} onChange={e=>{ setRuleText(e.target.value); setRuleErr(""); setRuleOk(""); if(rulePlan) setRulePlan(null); }} placeholder='예: "주말 할증 20%로"' style={{...inputStyle,flex:"1 1 220px",minWidth:0}}/>
+        <button type="submit" data-testid="rule-preview-btn" disabled={!ruleText.trim()} style={{fontSize:12.5,padding:"9px 15px",borderRadius:9,border:"none",background:ruleText.trim()?C.ink:C.lineSoft,color:ruleText.trim()?"#fff":C.faint,fontWeight:700,cursor:ruleText.trim()?"pointer":"default",whiteSpace:"nowrap"}}>미리보기</button>
+      </form>
+      {ruleErr && <div data-testid="rule-error" style={{marginTop:9,fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 11px",borderRadius:8,lineHeight:1.5}}>{ruleErr}</div>}
+      {ruleOk && <div data-testid="rule-ok" style={{marginTop:9,fontSize:12.5,color:C.emD,background:C.emL,padding:"8px 11px",borderRadius:8,lineHeight:1.5}}>{ruleOk}</div>}
+      {rulePlan && <div data-testid="rule-diff" style={{marginTop:10,border:`1px solid ${C.ai}44`,background:C.aiL,borderRadius:12,padding:"12px 14px"}}>
+        <div style={{fontSize:12.5,fontWeight:700,color:C.ai,marginBottom:8}}>변경 미리보기 · {rulePlan.title}</div>
+        {rulePlan.changes.map((ch,i)=>(
+          <div key={i} className="rule-diff-row" style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:6}}>
+            <span style={{fontSize:12,fontWeight:700,color:C.muted,minWidth:64}}>{ch.label}</span>
+            <span data-testid="rule-diff-before" style={{fontSize:13,color:C.warn,background:"#fff",padding:"4px 9px",borderRadius:8,textDecoration:"line-through",overflowWrap:"anywhere"}}>{ch.before}</span>
+            <span style={{color:C.faint}}>→</span>
+            <span data-testid="rule-diff-after" style={{fontSize:13,color:C.emD,background:"#fff",padding:"4px 9px",borderRadius:8,fontWeight:700,overflowWrap:"anywhere"}}>{ch.after}</span>
+          </div>
+        ))}
+        <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
+          <button type="button" data-testid="rule-apply-btn" disabled={ruleBusy} onClick={applyRule} style={{fontSize:12.5,padding:"8px 16px",borderRadius:8,border:"none",background:ruleBusy?C.lineSoft:C.em,color:ruleBusy?C.faint:"#fff",fontWeight:700,cursor:ruleBusy?"default":"pointer"}}>{ruleBusy?"적용 중…":"적용"}</button>
+          <button type="button" data-testid="rule-cancel-btn" onClick={cancelRulePreview} style={{fontSize:12.5,padding:"8px 14px",borderRadius:8,border:`1px solid ${C.line}`,background:"#fff",color:C.muted,fontWeight:600,cursor:"pointer"}}>취소</button>
+        </div>
+        <div style={{fontSize:11,color:C.muted,marginTop:6,lineHeight:1.5}}>아직 적용 전이에요. [적용]을 누르면 저장되고 손님 화면에 반영됩니다.</div>
+      </div>}
+    </div>
+
+    {tab==="bookings" && <>
+      {opErr && <div data-testid="admin-error" style={{fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 12px",borderRadius:9,marginBottom:10,lineHeight:1.5}}>{opErr}</div>}
+      <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,overflow:"hidden"}}>
       {bookings.length===0
         ? <div style={{padding:"40px 20px",textAlign:"center",color:C.faint,fontSize:13}}>아직 예약/신청이 없습니다. 사용자 화면에서 예약하면 여기에 실시간으로 나타납니다.</div>
         : bookings.map((b,i)=>{
           const isBlock=b.kind==="block";
+          const cancelled=isCancelledStatus(b.status);
           const inputs=isBlock?[]:bookingInputLines(b);
           const q=b.quote;
+          const editing=editingId===b.id;
           const targetTxt=isBlock
             ? `🚧 ${prettyLabel(b.target,"자원")} 사용 중지 · ${b.blockFrom}~${b.blockTo}`
             : `${prettyLabel(b.target,"예약 대상")}${b.slotKey?` · ${b.slotKey}`:""}`;
-          const statusTxt=isBlock?(b.status==="취소"?"해제됨":"중지"):(b.status==="취소"?"취소":prettyState(b.status));
-          return <div key={b.id} className="booking-row" style={{display:"flex",alignItems:"flex-start",gap:10,flexWrap:"wrap",padding:"14px 14px",borderBottom:i<bookings.length-1?`1px solid ${C.lineSoft}`:"none",opacity:b.status==="취소"?.5:1,background:isBlock?C.amberL:"transparent"}}>
-            <div style={{fontFamily:MONO,fontSize:11,color:C.faint,minWidth:40,paddingTop:2}}>{b.id}</div>
-            <div style={{flex:"1 1 170px",minWidth:0}}>
-              <div style={{fontSize:14,fontWeight:600,overflowWrap:"anywhere"}}>{targetTxt}</div>
-              {!isBlock && q && <div style={{fontSize:12.5,color:C.emD,fontWeight:700,marginTop:3}}>결제 금액 {formatWon(q.finalAmount)}</div>}
-              {!isBlock && q?.steps?.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:1,overflowWrap:"anywhere"}}>{breakdownText(q)}</div>}
-              {!isBlock && inputs.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:2,overflowWrap:"anywhere"}}>{inputs.join(" · ")}</div>}
-              <div style={{fontSize:11.5,color:C.faint,marginTop:2,overflowWrap:"anywhere"}}>{isBlock?(b.note||"관리자 차단"):new Date(b.createdAt).toLocaleString("ko-KR",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}</div>
+          const statusTxt=isBlock?(cancelled?"해제됨":"중지"):(cancelled?"취소":prettyState(b.status));
+          return <React.Fragment key={b.id}>
+            <div className="booking-row" style={{display:"flex",alignItems:"flex-start",gap:10,flexWrap:"wrap",padding:"14px 14px",borderBottom:(i<bookings.length-1||editing)?`1px solid ${C.lineSoft}`:"none",opacity:cancelled?.5:1,background:isBlock?C.amberL:"transparent"}}>
+              <div style={{fontFamily:MONO,fontSize:11,color:C.faint,minWidth:40,paddingTop:2}}>{b.id}</div>
+              <div style={{flex:"1 1 170px",minWidth:0}}>
+                <div style={{fontSize:14,fontWeight:600,overflowWrap:"anywhere"}}>{targetTxt}</div>
+                {!isBlock && q && <div style={{fontSize:12.5,color:C.emD,fontWeight:700,marginTop:3}}>결제 금액 {formatWon(q.finalAmount)}</div>}
+                {!isBlock && q?.steps?.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:1,overflowWrap:"anywhere"}}>{breakdownText(q)}</div>}
+                {!isBlock && inputs.length>0 && <div style={{fontSize:11.5,color:C.muted,marginTop:2,overflowWrap:"anywhere"}}>{inputs.join(" · ")}</div>}
+                <div style={{fontSize:11.5,color:C.faint,marginTop:2,overflowWrap:"anywhere"}}>{isBlock?(b.note||"관리자 차단"):new Date(b.createdAt).toLocaleString("ko-KR",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}</div>
+              </div>
+              <div style={{display:"flex",alignItems:"center",gap:6,marginLeft:"auto",flexWrap:"wrap",maxWidth:"100%"}}>
+                <span style={{fontSize:11,fontWeight:700,padding:"3px 9px",borderRadius:99,background:cancelled?C.warnL:isBlock?C.amber+"22":C.emL,color:cancelled?C.warn:isBlock?C.amber:C.emD,whiteSpace:"nowrap"}}>{statusTxt}</span>
+                {!cancelled && <div className="booking-actions" style={{display:"flex",gap:5,flexWrap:"wrap",justifyContent:"flex-end"}}>
+                  {!isBlock && nextStates.filter(s=>s!==b.status).slice(0,2).map(s=>(
+                    <button key={s} onClick={()=>changeBooking(b.id,{status:s})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.line}`,background:"#fff",color:C.muted,cursor:"pointer",whiteSpace:"nowrap"}}>{prettyState(s)}</button>
+                  ))}
+                  {!isBlock && <button data-testid={`admin-edit-${b.id}`} onClick={()=>{ setOpErr(""); setEditingId(editing?null:b.id); }} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.ink}33`,background:"#fff",color:C.ink,cursor:"pointer",whiteSpace:"nowrap"}}>{editing?"닫기":"변경"}</button>}
+                  <button onClick={()=>changeBooking(b.id,{status:"취소"})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.warn}44`,background:"#fff",color:C.warn,cursor:"pointer",whiteSpace:"nowrap"}}>{isBlock?"중지 해제":"취소"}</button>
+                </div>}
+              </div>
             </div>
-            <div style={{display:"flex",alignItems:"center",gap:6,marginLeft:"auto",flexWrap:"wrap",maxWidth:"100%"}}>
-              <span style={{fontSize:11,fontWeight:700,padding:"3px 9px",borderRadius:99,background:b.status==="취소"?C.warnL:isBlock?C.amber+"22":C.emL,color:b.status==="취소"?C.warn:isBlock?C.amber:C.emD,whiteSpace:"nowrap"}}>{statusTxt}</span>
-              {b.status!=="취소" && <div className="booking-actions" style={{display:"flex",gap:5,flexWrap:"wrap",justifyContent:"flex-end"}}>
-                {!isBlock && nextStates.filter(s=>s!==b.status).slice(0,2).map(s=>(
-                  <button key={s} onClick={()=>updateBooking(b.id,{status:s})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.line}`,background:"#fff",color:C.muted,cursor:"pointer",whiteSpace:"nowrap"}}>{prettyState(s)}</button>
-                ))}
-                <button onClick={()=>updateBooking(b.id,{status:"취소"})} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:`1px solid ${C.warn}44`,background:"#fff",color:C.warn,cursor:"pointer",whiteSpace:"nowrap"}}>{isBlock?"중지 해제":"취소"}</button>
-              </div>}
-            </div>
-          </div>;
+            {editing && <div style={{padding:"0 14px 14px",borderBottom:i<bookings.length-1?`1px solid ${C.lineSoft}`:"none"}}>
+              <BookingEditForm booking={b} nenv={nenv} bookings={bookings} blockedSlots={blockedSlots} onSave={saveEditedBooking} onCancel={()=>setEditingId(null)}/>
+            </div>}
+          </React.Fragment>;
         })}
+      </div>
+    </>}
+
+    {tab==="block" && <div data-testid="blocked-tab" style={{display:"flex",flexDirection:"column",gap:12}}>
+      <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:16}}>
+        <div style={{fontSize:14,fontWeight:700,marginBottom:4}}>🚫 휴무·차단 날짜/시간 관리</div>
+        <div style={{fontSize:12,color:C.muted,lineHeight:1.55,marginBottom:12}}>특정 날짜나 매주 반복되는 요일, 특정 시간대를 막아 두면 손님 예약·변경이 거절돼요. 막힌 날짜는 손님 화면에서 회색으로 표시됩니다.</div>
+        <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}}>
+          <button type="button" data-testid="block-mode-date" onClick={()=>{ setBlockMode("date"); setBlockErr(""); }} style={optChip(blockMode==="date")}>특정 날짜</button>
+          <button type="button" data-testid="block-mode-weekday" onClick={()=>{ setBlockMode("weekday"); setBlockErr(""); }} style={optChip(blockMode==="weekday")}>매주 요일 반복</button>
+        </div>
+        <div className="ops-form" style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"flex-end"}}>
+          {blockMode==="date"
+            ? <label style={{fontSize:12,color:C.muted,display:"flex",flexDirection:"column",gap:4}}>날짜
+                <input data-testid="block-date-input" type="date" value={blockDate} onChange={e=>{ setBlockDate(e.target.value); setBlockErr(""); }} style={{...inputStyle,padding:"8px 10px",fontSize:13}}/>
+              </label>
+            : <label style={{fontSize:12,color:C.muted,display:"flex",flexDirection:"column",gap:4}}>요일
+                <select data-testid="block-weekday-select" value={blockWeekday} onChange={e=>{ setBlockWeekday(e.target.value); setBlockErr(""); }} style={{...inputStyle,padding:"8px 10px",fontSize:13,width:120}}>
+                  {WEEKDAY_NAMES.map((w,i)=><option key={i} value={String(i)}>{i===0?"일요일":`${w}요일`}</option>)}
+                </select>
+              </label>}
+          <label style={{fontSize:12,color:C.muted,display:"flex",flexDirection:"column",gap:4}}>시간대
+            <select data-testid="block-time-select" value={blockTime} onChange={e=>{ setBlockTime(e.target.value); setBlockErr(""); }} style={{...inputStyle,padding:"8px 10px",fontSize:13,width:130}}>
+              <option value="">종일</option>
+              {timeOptions.map(t=><option key={t} value={t}>{t}</option>)}
+            </select>
+          </label>
+          <label style={{fontSize:12,color:C.muted,display:"flex",flexDirection:"column",gap:4,flex:"1 1 130px",minWidth:0}}>사유 (선택)
+            <input data-testid="block-reason-input" value={blockReason} onChange={e=>{ setBlockReason(e.target.value); setBlockErr(""); }} placeholder="예: 정기 휴무" style={{...inputStyle,padding:"8px 10px",fontSize:13}}/>
+          </label>
+          <button type="button" data-testid="block-add-btn" disabled={blockBusy} onClick={submitBlockedSlot} style={{fontSize:12.5,padding:"9px 15px",borderRadius:9,border:"none",background:blockBusy?C.lineSoft:C.amber,color:blockBusy?C.faint:"#fff",fontWeight:700,cursor:blockBusy?"default":"pointer",whiteSpace:"nowrap"}}>{blockBusy?"추가 중…":"차단 추가"}</button>
+        </div>
+        {blockErr && <div data-testid="block-error" style={{marginTop:9,fontSize:12.5,color:C.warn,background:C.warnL,padding:"8px 11px",borderRadius:8,lineHeight:1.5}}>{blockErr}</div>}
+        {blockMsg && <div data-testid="block-msg" style={{marginTop:9,fontSize:12.5,color:C.emD,background:C.emL,padding:"8px 11px",borderRadius:8,lineHeight:1.5}}>{blockMsg}</div>}
+      </div>
+      <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:"6px 16px"}}>
+        {blockedSlots.length===0
+          ? <div style={{padding:"20px 0",textAlign:"center",color:C.faint,fontSize:13}}>등록된 휴무·차단이 없습니다.</div>
+          : blockedSlots.map((s,i)=>(
+            <div key={s.id} data-testid={`blocked-row-${s.id}`} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,padding:"11px 0",borderBottom:i<blockedSlots.length-1?`1px solid ${C.lineSoft}`:"none",flexWrap:"wrap"}}>
+              <div style={{minWidth:0,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                <span style={{fontSize:13,fontWeight:700,color:C.amber,background:C.amberL,padding:"3px 9px",borderRadius:99,whiteSpace:"nowrap"}}>🚫 {blockedSlotLabel(s, Date.now())}</span>
+                {s.reason && <span style={{fontSize:12,color:C.muted,overflowWrap:"anywhere"}}>{s.reason}</span>}
+              </div>
+              <button type="button" data-testid={`blocked-remove-${s.id}`} onClick={()=>removeBlocked(s.id)} style={{fontSize:12,padding:"6px 11px",borderRadius:8,border:`1px solid ${C.warn}44`,background:"#fff",color:C.warn,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap"}}>차단 해제</button>
+            </div>
+          ))}
+      </div>
+      <div style={{fontSize:11.5,color:C.faint,lineHeight:1.55}}>객실·의사 등 특정 대상을 기간으로 막으려면 <b style={{color:C.muted}}>자원</b> 탭에서 <b style={{color:C.muted}}>중지</b>를 누르세요.</div>
     </div>}
 
     {tab==="resources" && <div style={{display:"flex",flexDirection:"column",gap:10}}>
@@ -1676,7 +1991,10 @@ function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
             : <span style={{fontSize:12.5,color:C.faint}}>{r.capacity!=null?`재고 ${r.capacity}개`:"등록된 대상 없음"}</span>}
           {blockFor && r.instances.some(it=>it.label===blockFor) &&
             <BlockForm target={blockFor} bookings={bookings} onCancel={()=>setBlockFor(null)}
-              onConfirm={(from,to,note)=>{ addBooking({kind:"block",target:blockFor,blockFrom:from,blockTo:to,note}); setBlockFor(null); }}/>}
+              onConfirm={async(from,to,note)=>{
+                try{ await addBooking({kind:"block",target:blockFor,blockFrom:from,blockTo:to,note}); setBlockFor(null); }
+                catch(e){ setOpErr(e?.message||"차단하지 못했어요."); }
+              }}/>}
         </div>
       ))}
     </div>}
@@ -1711,6 +2029,12 @@ function AdminScreen({nenv,bookings,updateBooking,addBooking,updateConfig}){
         </div>
       </div>;
     })()}
+
+    {tab==="qr" && (storeCode
+      ? <StoreQrPanel code={storeCode} storeName={storeName||nenv.meta.name} address={storeAddress} onAddressSave={onAddressSave}/>
+      : <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:"26px 20px",textAlign:"center",color:C.muted,fontSize:13,lineHeight:1.65}}>
+          이 화면은 가맹점 코드 없이 설계만 보고 있어요. <b style={{color:C.ink}}>가맹점 코드로 개설</b>하면 이 곳에서 손님용 링크의 <b style={{color:C.ink}}>QR 코드·PNG 다운로드·인쇄용 카드</b>를 만들 수 있어요.
+        </div>)}
   </div>;
 }
 
@@ -1794,21 +2118,22 @@ function DatePick({pick,setPick,taken,field="date"}){
   const today=new Date();
   return <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:6,marginBottom:8}}>
     {days.map(d=>{const dt=new Date(today);dt.setDate(today.getDate()+d);dt.setHours(12,0,0,0);const lbl=`${dt.getMonth()+1}/${dt.getDate()}`;
-      const isTaken=taken&&taken(lbl);
+      const isTaken=taken&&taken(lbl, dt.getTime());
       const sel=pick[field]===lbl;
       return <button key={d} disabled={isTaken} onClick={()=>setPick(p=>({...p,[field]:lbl,[field+"Ts"]:dt.getTime(),time:undefined,slotKey:undefined}))} style={{padding:"9px 0",borderRadius:8,border:`1px solid ${sel?C.em:C.line}`,background:isTaken?C.lineSoft:sel?C.em:"#fff",color:isTaken?C.faint:sel?"#fff":C.ink,fontSize:11.5,fontWeight:600,cursor:isTaken?"not-allowed":"pointer",textDecoration:isTaken?"line-through":"none"}}>{lbl}</button>;
     })}
   </div>;
 }
 // 기간 선택 — 체크인 먼저, 그다음 체크아웃(체크인 이후만 활성). 클릭으로 범위 잡음.
-function RangePick({pick,setPick}){
+function RangePick({pick,setPick,isDisabled}){
   const days=Array.from({length:21},(_,i)=>i);
   const today=new Date();
   return <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:6,marginBottom:8}}>
     {days.map(d=>{const dt=new Date(today);dt.setDate(today.getDate()+d);dt.setHours(12,0,0,0);const ts=dt.getTime();const lbl=`${dt.getMonth()+1}/${dt.getDate()}`;
       const inRange = pick.checkInTs && pick.checkOutTs && ts>=pick.checkInTs && ts<=pick.checkOutTs;
       const isCI = pick.checkIn===lbl, isCO=pick.checkOut===lbl;
-      const disabled = pick.checkIn && !pick.checkOut && ts<=pick.checkInTs;  // 체크아웃 고를 땐 체크인 이후만
+      const blocked = isDisabled&&isDisabled(ts);
+      const disabled = blocked || (pick.checkIn && !pick.checkOut && ts<=pick.checkInTs);  // 체크아웃 고를 땐 체크인 이후만 · 휴무일은 막힘
       return <button key={d} disabled={disabled} onClick={()=>{
         setPick(p=>{
           if(!p.checkIn || (p.checkIn&&p.checkOut)){ return {...p,checkIn:lbl,checkInTs:ts,checkOut:undefined,checkOutTs:undefined}; }  // 새 체크인
@@ -1989,3 +2314,224 @@ function Empty(){return <div style={{padding:"50px 20px",textAlign:"center",bord
   <div style={{fontSize:14,color:C.muted,marginBottom:4}}>위에 운영 방식을 말로 쓰고 "만들기"를 눌러보세요.</div>
   <div style={{fontSize:12.5}}>예: "이비인후과 예약. 의사 두 명, 30분 단위 진료…"</div>
 </div>;}
+
+/* ══════════════════════════════════════════════
+   BOOKING EDIT — 손님('내 예약')·관리자 공용: 날짜/시간·인원·옵션 변경 폼
+   ══════════════════════════════════════════════ */
+function parseInitialEditPick(booking, unit){
+  const now=Date.now();
+  const parsed=parseSlotKey(booking.slotKey, now);
+  const detail=booking.detail||{};
+  const base={inputs:{...(booking.inputs||detail.inputs||{})}, detail:{...detail}, qty:Math.max(1, +(booking.qty||detail.qty||1))};
+  if(unit==="slot"){
+    if(parsed&&parsed.kind==="slot") return {...base,date:parsed.date.md,dateTs:parsed.date.ts,time:parsed.time};
+    const d=parseDateToken(detail.date, now);
+    return {...base,date:detail.date||"",dateTs:detail.dateTs||(d?d.ts:now),time:detail.time||""};
+  }
+  if(unit==="day"){
+    if(parsed&&parsed.kind==="day") return {...base,date:parsed.date.md,dateTs:parsed.date.ts};
+    const d=parseDateToken(detail.date, now);
+    return {...base,date:detail.date||"",dateTs:detail.dateTs||(d?d.ts:now)};
+  }
+  if(unit==="range"){
+    if(parsed&&parsed.kind==="range") return {...base,checkIn:parsed.from.md,checkInTs:parsed.from.ts,checkOut:parsed.to.md,checkOutTs:parsed.to.ts};
+    const from=parseDateToken(detail.checkIn||booking.rangeFrom||booking.checkIn, now);
+    const to=parseDateToken(detail.checkOut||booking.rangeTo||booking.checkOut, now);
+    return {...base,checkIn:from?from.md:"",checkInTs:from?from.ts:undefined,checkOut:to?to.md:"",checkOutTs:to?to.ts:undefined};
+  }
+  return base;
+}
+
+function BookingEditForm({booking,nenv,bookings,blockedSlots=[],onSave,onCancel}){
+  const res=nenv.resources.find(r=>(booking.facility&&(r.label===booking.facility||r.id===booking.facility))||r.instances.some(it=>it.label===booking.target))||nenv.resources[0];
+  const unit=res?res.unit:(["slot","day","range"].includes(booking.kind)?booking.kind:"none");
+  const alloc=res?.alloc||booking.alloc||"exclusive";
+  const spec=nenv.priceSpec||null;
+  const inputFields=spec?.conditionFields||[];
+  const [ep,setEp]=useState(()=>parseInitialEditPick(booking, unit));
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState("");
+
+  if(booking.kind==="approval"){
+    const ent=nenv.entities[0]||nenv.relationships[0];
+    const entFields=(ent?.fields||[]).filter(f=>!/^id$/i.test(f.key)&&!RAW_TYPES.has(String(f.key).toLowerCase())&&fieldLabel(f));
+    const [detail,setDetail]=useState(()=>({...booking.detail||{}}));
+    const saveApproval=async()=>{
+      if(busy) return; setBusy(true); setErr("");
+      try{ await onSave(booking.id,{detail:{...detail}}); }
+      catch(e){ setErr(e?.message||"변경하지 못했어요."); }
+      finally{ setBusy(false); }
+    };
+    return <div className="booking-edit" data-testid={`booking-edit-${booking.id}`} style={{marginTop:10,padding:"12px 13px",background:C.bg,border:`1px solid ${C.line}`,borderRadius:12}}>
+      <div style={{fontSize:12.5,fontWeight:700,marginBottom:9}}>신청 내용 변경 · {booking.id}</div>
+      {entFields.length===0 && <div style={{fontSize:12,color:C.faint,marginBottom:8}}>변경할 입력 항목이 없습니다.</div>}
+      {entFields.map(f=>
+        <div key={f.key} style={{marginBottom:9}}>
+          <div style={{fontSize:12,fontWeight:700,marginBottom:4}}>{fieldLabel(f)}</div>
+          <input value={detail[f.key]||""} onChange={e=>setDetail(d=>({...d,[f.key]:e.target.value}))} placeholder={`${fieldLabel(f)} 입력`} style={{...inputStyle,padding:"9px 11px",fontSize:13}}/>
+        </div>
+      )}
+      {err && <div data-testid="booking-edit-error" style={{fontSize:12,color:C.warn,background:C.warnL,padding:"7px 10px",borderRadius:8,marginBottom:8}}>{err}</div>}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+        <button type="button" disabled={busy} onClick={saveApproval} style={{fontSize:12.5,padding:"8px 14px",borderRadius:8,border:"none",background:busy?C.lineSoft:C.em,color:busy?C.faint:"#fff",fontWeight:700,cursor:busy?"default":"pointer"}}>{busy?"저장 중…":"변경 저장"}</button>
+        <button type="button" onClick={onCancel} style={{fontSize:12.5,padding:"8px 12px",borderRadius:8,border:"none",background:"transparent",color:C.faint,cursor:"pointer"}}>닫기</button>
+      </div>
+    </div>;
+  }
+
+  const baseCandidate={...booking, capacity: booking.capacity!=null?booking.capacity:(res?.capacity!=null?res.capacity:1), alloc};
+  const checkSlot=(slotKey)=>validateBookingCandidate(bookings, blockedSlots, {...baseCandidate, slotKey, status:"확정"}, {ignoreId:booking.id, now:Date.now()});
+  const isBlockedDate=(ts,time)=>ts!=null && !!blockedSlotOnDate(blockedSlots, ts, {time:time||null, now:Date.now()});
+  const nights=(ep.checkInTs!=null&&ep.checkOutTs!=null)?Math.max(1,Math.round((ep.checkOutTs-ep.checkInTs)/86400000)):0;
+  const qUnits=unit==="range"?(nights||1):(alloc==="quantity"&&unit==="none")?Math.max(1,+(ep.qty||1)):1;
+  const qDates=unit==="range"?(nights>0?Array.from({length:nights},(_,i)=>ep.checkInTs+i*86400000):null):((unit==="slot"||unit==="day")&&ep.dateTs!=null?[ep.dateTs]:null);
+  const previewQuote=spec&&spec.basePrice!=null?computeQuote(spec,{units:qUnits,dates:qDates,inputs:ep.inputs||{}}):null;
+
+  const save=async()=>{
+    if(busy) return; setBusy(true); setErr("");
+    try{
+      let patch={};
+      if(unit==="slot"){
+        if(!ep.date||!ep.time) throw new Error("날짜와 시간을 선택하세요.");
+        const slotKey=`${ep.date} ${ep.time}`;
+        const [h,m]=String(ep.time).split(":").map(Number); const d=new Date(ep.dateTs||Date.now()); d.setHours(h||0,m||0,0,0);
+        patch={slotKey, when:d.getTime(), date:ep.date, dateTs:ep.dateTs, time:ep.time, detail:{...(booking.detail||{}), date:ep.date, dateTs:ep.dateTs, time:ep.time, slotKey}};
+      } else if(unit==="day"){
+        if(!ep.date) throw new Error("날짜를 선택하세요.");
+        patch={slotKey:ep.date, when:ep.dateTs, date:ep.date, dateTs:ep.dateTs, detail:{...(booking.detail||{}), date:ep.date, dateTs:ep.dateTs}};
+      } else if(unit==="range"){
+        if(!ep.checkIn||!ep.checkOut) throw new Error("체크인·체크아웃 날짜를 선택하세요.");
+        const n=Math.max(1,Math.round((ep.checkOutTs-ep.checkInTs)/86400000));
+        const slotKey=`${ep.checkIn}~${ep.checkOut}`;
+        patch={slotKey, when:ep.checkInTs, checkIn:ep.checkIn, checkOut:ep.checkOut, checkInTs:ep.checkInTs, checkOutTs:ep.checkOutTs, rangeFrom:ep.checkIn, rangeTo:ep.checkOut, fromTs:ep.checkInTs, toTs:ep.checkOutTs, nights:n, detail:{...(booking.detail||{}), checkIn:ep.checkIn, checkOut:ep.checkOut, checkInTs:ep.checkInTs, checkOutTs:ep.checkOutTs, nights:n}};
+      } else if(alloc==="quantity"){
+        const qty=Math.max(1, +(ep.qty||1));
+        patch={slotKey:`${qty}개`, qty, detail:{...(booking.detail||{}), qty}};
+      }
+      const inputs=ep.inputs||{};
+      patch.inputs=inputs;
+      patch.detail={...(patch.detail||booking.detail||{}), inputs};
+      if(previewQuote) patch.quote=previewQuote;
+      await onSave(booking.id, patch);
+    }catch(e){ setErr(e?.message||"변경하지 못했어요."); }
+    finally{ setBusy(false); }
+  };
+
+  return <div className="booking-edit" data-testid={`booking-edit-${booking.id}`} style={{marginTop:10,padding:"12px 13px",background:C.bg,border:`1px solid ${C.line}`,borderRadius:12}}>
+    <div style={{fontSize:12.5,fontWeight:700,marginBottom:9}}>예약 변경 · {booking.id} {booking.target?`· ${prettyLabel(booking.target,"예약 대상")}`:""}</div>
+    {unit==="slot" && <>
+      <div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>날짜</div>
+      <DatePick pick={ep} setPick={setEp} field="date" taken={(lbl,ts)=> isBlockedDate(ts, ep.time) || (ep.time ? !checkSlot(`${lbl} ${ep.time}`).ok : false)}/>
+      {ep.date && <>
+        <div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>시간</div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6,marginBottom:8}}>
+          {genTimeSlots(nenv.configuration||{}).map((t,i)=>{
+            const resChk=checkSlot(`${ep.date} ${t}`);
+            const blocked=isBlockedDate(ep.dateTs,t);
+            const dis=!resChk.ok||blocked;
+            return <button key={i} type="button" disabled={dis} title={dis?(blocked?"휴무·차단된 시간":resChk.message):""} onClick={()=>setEp(p=>({...p,time:t}))} style={{padding:"8px 0",borderRadius:8,border:`1px solid ${ep.time===t?C.em:C.line}`,background:dis?C.lineSoft:ep.time===t?C.em:"#fff",color:dis?C.faint:ep.time===t?"#fff":C.ink,fontSize:12,fontWeight:600,cursor:dis?"not-allowed":"pointer",textDecoration:dis?"line-through":"none"}}>{t}</button>;
+          })}
+        </div>
+      </>}
+    </>}
+    {unit==="day" && <>
+      <div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>날짜</div>
+      <DatePick pick={ep} setPick={setEp} field="date" taken={(lbl,ts)=> isBlockedDate(ts) || !checkSlot(lbl).ok}/>
+    </>}
+    {unit==="range" && <>
+      <div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>{ep.checkIn&&!ep.checkOut?"체크아웃 날짜":"체크인 · 체크아웃 날짜"}</div>
+      <RangePick pick={ep} setPick={setEp} isDisabled={ts=>isBlockedDate(ts)}/>
+      {ep.checkIn && ep.checkOut && <div style={{fontSize:12,color:C.emD,fontWeight:700,marginBottom:8}}>{ep.checkIn} → {ep.checkOut} · {nights}박</div>}
+    </>}
+    {alloc==="quantity" && unit==="none" && <>
+      <div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>수량</div>
+      <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}>
+        <button type="button" onClick={()=>setEp(p=>({...p,qty:Math.max(1,(p.qty||1)-1)}))} style={qtyBtn}>−</button>
+        <span style={{fontSize:17,fontWeight:700,minWidth:28,textAlign:"center"}}>{ep.qty||1}</span>
+        <button type="button" onClick={()=>setEp(p=>({...p,qty:(p.qty||1)+1}))} style={qtyBtn}>+</button>
+        {res?.capacity!=null && <span style={{fontSize:11.5,color:C.faint}}>최대 {res.capacity}개</span>}
+      </div>
+    </>}
+    {inputFields.length>0 && <div style={{marginBottom:8}}>
+      {inputFields.map(f=>{
+        const curVal=ep.inputs?.[f.key];
+        const noneSel=curVal===undefined||curVal===""||curVal===null;
+        const isSel=v=>!noneSel&&sameValue(curVal,v);
+        return <div key={f.key} style={{marginBottom:9}}>
+          <div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:5}}>{f.label}</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+            <button type="button" onClick={()=>setEp(p=>({...p,inputs:{...(p.inputs||{}),[f.key]:""}}))} style={optChip(noneSel)}>선택 안 함</button>
+            {f.values.map((o,i)=>(
+              <button key={i} type="button" onClick={()=>setEp(p=>({...p,inputs:{...(p.inputs||{}),[f.key]:o.value}}))} style={optChip(isSel(o.value))}>{`${o.label}${o.hint?` · ${o.hint}`:""}`}</button>
+            ))}
+          </div>
+        </div>;
+      })}
+    </div>}
+    {previewQuote && <PriceBreakdown quote={previewQuote} title="변경 후 요금" compact/>}
+    {err && <div data-testid="booking-edit-error" style={{fontSize:12,color:C.warn,background:C.warnL,padding:"7px 10px",borderRadius:8,marginTop:8,lineHeight:1.5}}>{err}</div>}
+    <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:10}}>
+      <button type="button" data-testid={`booking-edit-save-${booking.id}`} disabled={busy} onClick={save} style={{fontSize:12.5,padding:"8px 14px",borderRadius:8,border:"none",background:busy?C.lineSoft:C.em,color:busy?C.faint:"#fff",fontWeight:700,cursor:busy?"default":"pointer"}}>{busy?"저장 중…":"변경 저장"}</button>
+      <button type="button" onClick={onCancel} style={{fontSize:12.5,padding:"8px 12px",borderRadius:8,border:"none",background:"transparent",color:C.faint,cursor:"pointer"}}>닫기</button>
+    </div>
+  </div>;
+}
+
+/* ══════════════════════════════════════════════
+   STORE QR — 가게 전용 QR 코드 · PNG 다운로드 · 인쇄용 카드 미리보기
+   ══════════════════════════════════════════════ */
+function StoreQrPanel({code, storeName, address, onAddressSave}){
+  const base=(typeof window!=="undefined" ? window.location.origin+window.location.pathname : "");
+  const guestUrl=storeGuestUrl(code, base);
+  const [copied,setCopied]=useState("");
+  const [addr,setAddr]=useState(address||"");
+  useEffect(()=>{ setAddr(address||""); },[address]);
+  const svgUrl=useMemo(()=>qrSvgDataUrl(guestUrl,{border:4,title:`${storeName||code} 예약 QR 코드`}),[guestUrl,storeName,code]);
+  async function copyLink(){
+    const ok=await copyText(guestUrl);
+    setCopied(ok?"ok":"fail");
+    setTimeout(()=>setCopied(""),2200);
+  }
+  function downloadPng(){
+    try{ downloadQrPng(guestUrl, qrFileName(code)); }catch(_){}
+  }
+  return <div className="qr-panel" data-testid="qr-panel">
+    <div style={{background:C.panel,border:`1px solid ${C.line}`,borderRadius:14,padding:16,minWidth:0}}>
+      <div style={{fontSize:14,fontWeight:700,marginBottom:4}}>🏪 가게 전용 QR 코드</div>
+      <div style={{fontSize:12,color:C.muted,lineHeight:1.55,marginBottom:12}}>손님이 스캔하면 이 가게의 예약 화면으로 바로 연결돼요. 외부 서비스 없이 이 브라우저에서 바로 만들어요.</div>
+      <div style={{display:"flex",gap:16,flexWrap:"wrap",alignItems:"center"}}>
+        <div data-testid="qr-preview" style={{background:"#fff",border:`1px solid ${C.line}`,borderRadius:12,padding:8,width:168,height:168,flex:"0 0 auto"}}>
+          <img src={svgUrl} alt={`${storeName||code} 손님용 예약 QR 코드`} width="152" height="152" style={{display:"block",width:"100%",height:"100%"}}/>
+        </div>
+        <div style={{minWidth:0,flex:"1 1 200px"}}>
+          <div style={{fontSize:11.5,fontWeight:700,color:C.muted,marginBottom:4}}>손님용 예약 링크</div>
+          <div className="store-link-row" style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+            <input data-testid="qr-guest-link" readOnly aria-label="손님용 예약 링크" value={guestUrl} onFocus={e=>e.target.select()} style={{flex:"1 1 180px",minWidth:0,padding:"8px 10px",borderRadius:8,border:`1px solid ${C.line}`,fontSize:11.5,fontFamily:MONO,color:C.ink,background:C.bg}}/>
+            <button type="button" data-testid="qr-copy-btn" className="es-tool-btn" onClick={copyLink} style={{borderColor:C.em,color:C.emD,whiteSpace:"nowrap"}}>{copied==="ok"?"✓ 복사됨":"링크 복사"}</button>
+          </div>
+          <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
+            <button type="button" data-testid="qr-download-btn" onClick={downloadPng} style={{fontSize:12.5,padding:"8px 13px",borderRadius:9,border:"none",background:C.em,color:"#fff",fontWeight:700,cursor:"pointer"}}>⬇ PNG 다운로드</button>
+            <button type="button" data-testid="qr-print-btn" onClick={()=>{ try{ window.print(); }catch(_){} }} style={{fontSize:12.5,padding:"8px 13px",borderRadius:9,border:`1px solid ${C.line}`,background:"#fff",color:C.ink,fontWeight:600,cursor:"pointer"}}>🖨 인쇄하기</button>
+          </div>
+          <div style={{marginTop:12}}>
+            <div style={{fontSize:11.5,fontWeight:700,color:C.muted,marginBottom:4}}>가게 주소 (인쇄 카드에 표시)</div>
+            <input data-testid="qr-address-input" aria-label="가게 주소" value={addr} onChange={e=>setAddr(e.target.value)} onBlur={()=>{ if(onAddressSave && addr.trim()!==(address||"")) onAddressSave(addr.trim()); }} placeholder="예: 서울 강남구 테헤란로 123" style={{...inputStyle,padding:"8px 10px",fontSize:12.5}}/>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div style={{minWidth:0}}>
+      <div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>인쇄용 카드 미리보기</div>
+      <div className="qr-print-card" data-testid="qr-print-card" style={{background:"#fff",border:`1px solid ${C.line}`,borderRadius:16,padding:"26px 24px",textAlign:"center",maxWidth:360,margin:"0 auto",boxShadow:"0 6px 24px rgba(0,0,0,.06)"}}>
+        <div style={{fontSize:11,color:C.emD,fontWeight:700,letterSpacing:1,marginBottom:4}}>ONLINE RESERVATION</div>
+        <div style={{fontSize:20,fontWeight:700,marginBottom:2,overflowWrap:"anywhere"}}>{storeName||code}</div>
+        <div style={{fontSize:12,color:C.muted,marginBottom:14}}>온라인 예약</div>
+        <img src={svgUrl} alt="예약 QR 코드" style={{width:190,height:190,display:"block",margin:"0 auto 12px"}}/>
+        <div style={{fontSize:13.5,fontWeight:600,lineHeight:1.6,wordBreak:"keep-all"}}>휴대폰 카메라로<br/>위 QR을 찍어 예약하세요</div>
+        <div style={{fontSize:11.5,color:C.muted,marginTop:10,lineHeight:1.55}}>QR을 찍으면 이 가게의 온라인 예약 페이지가 바로 열려요.</div>
+        {addr.trim() && <div data-testid="qr-card-address" style={{fontSize:12.5,color:C.ink,fontWeight:600,marginTop:10,overflowWrap:"anywhere"}}>📍 {addr.trim()}</div>}
+        <div style={{fontSize:10.5,color:C.faint,marginTop:12,fontFamily:MONO,overflowWrap:"anywhere"}}>{guestUrl}</div>
+      </div>
+    </div>
+  </div>;
+}

@@ -10,7 +10,9 @@
 aws/
 ├── template.yaml   SAM 템플릿 (HTTP API + Lambda + DynamoDB 단일 테이블)
 ├── stores.mjs      Lambda 핸들러(Node.js 20+, ESM)
+├── booking_ops.mjs 예약 취소·변경·차단·정원 검증 공용 규칙 (프론트 `src/store_repository.js` 와 함께 사용)
 ├── stores.test.mjs 단위 테스트 (npm test 에 포함)
+├── booking_ops.test.mjs 예약 운영·DynamoDB 검증 테스트
 └── README.md
 ```
 
@@ -18,20 +20,23 @@ aws/
 
 | Method | Path | 설명 | PIN |
 |---|---|---|---|
-| POST | `/stores` | 가맹점 개설 `{ code, name, pin, state }` | – |
-| GET | `/stores/{code}` | 가맹점 조회(공개, PIN 해시 제외) | – |
-| PUT | `/stores/{code}` | 매장명·환경 설계·요금 설정 수정 `{ pin, name?, state? }` | 필요 |
-| POST | `/stores/{code}/bookings` | 예약/신청 추가 `{ booking }` | – |
-| PATCH | `/stores/{code}/bookings/{id}` | 예약 상태 변경 `{ pin?, patch }` | 관리자 변경 시 필요, 손님 `"취소"`는 허용 |
+| POST | `/stores` | 가맹점 개설 `{ code, name, pin, state, address? }` | – |
+| GET | `/stores/{code}` | 가맹점 조회(공개, PIN 해시 제외 · `bookings`·`blockedSlots` 포함) | – |
+| PUT | `/stores/{code}` | 매장명·주소·차단 목록·환경 설계·요금 설정 수정 `{ pin, name?, address?, blockedSlots?, state? }` | 필요 |
+| POST | `/stores/{code}/bookings` | 예약/신청 추가 `{ booking }` — 차단·중복·정원 초과면 409 | – |
+| PATCH | `/stores/{code}/bookings/{id}` | 예약 취소·변경 `{ pin?, patch }` | 관리자 변경 시 필요 · 손님은 `"취소"`/`cancelled` 와 날짜/시간·인원/옵션 변경 허용 |
 
 - `PUT` 을 `{ pin }` 만 보내면 PIN 확인(점주 관리자 링크 인증)으로 쓸 수 있다.
 - 관리자 PIN 은 PBKDF2-SHA256(100,000회, 16바이트 salt) 해시로만 저장하며 원문은 저장·응답하지 않는다.
+- 차단(휴무) `blockedSlots`: `[{ id, date?: "YYYY-MM-DD", weekday?: 0~6, time?: "HH:MM"|null, allDay, reason, createdAt }]` — 특정 날짜·매주 요일·특정 시간대를 막는다.
+- 예약 생성·변경 시 `validateBookingCandidate` 가 차단된 날짜/시간(`SLOT_BLOCKED`), 같은 대상·시간대 중복(`DUPLICATE_SLOT`), 정원/수량 초과(`CAPACITY_EXCEEDED`)를 409 와 한국어 메시지로 거절한다.
+- 예약 변경 권한(`patchNeedsPin`): 손님은 PIN 없이 상태 `취소`(별칭 `cancelled` → `취소` 저장)와 날짜/시간(`slotKey`, `when`, `qty`, `inputs` 등)을 바꿀 수 있고, 대상(`target`)·다른 상태(`사용 중` 등)·기간 차단 해제는 관리자 PIN 이 필요하다.
 
 ### DynamoDB 단일 테이블 설계
 
 | 항목 | PK | SK | 주요 속성 |
 |---|---|---|---|
-| 가맹점 메타 | `STORE#{code}` | `META` | name, pinHash, state(JSON 문자열), bookingSeq, createdAt, updatedAt |
+| 가맹점 메타 | `STORE#{code}` | `META` | name, address, pinHash, state(JSON 문자열), blockedSlots(JSON 문자열), bookingSeq, createdAt, updatedAt |
 | 예약/신청 | `STORE#{code}` | `BOOKING#{id}` | id, status, data(JSON 문자열), createdAt |
 
 - `PK = STORE#{code}` 로 가맹점을 파티션 단위로 나눠 서로의 데이터가 완전히 격리된다.
