@@ -2,7 +2,21 @@
 
 말로 운영 환경을 만드는 데모(3화면: 설계·사용자·관리자)를 **내 AWS(S3 + Lambda)**에 올리는 방법.
 
-구조:
+## 🏪 가맹점 코드(멀티테넌트) 모드
+
+설계를 마친 뒤 스튜디오의 **"🏪 가맹점 코드로 개설하기"**에서 매장명·가맹점 코드(영문 소문자·숫자·하이픈, 자동 생성 가능)·관리자 PIN(4자 이상)을 정하면
+현재 환경 설계와 요금 설정을 그 가맹점 코드로 저장하고 전용 링크 두 개를 만들어 준다.
+
+| 링크 | 주소 | 화면 |
+|---|---|---|
+| 손님용 예약 링크 | `?store={code}` | 스튜디오 설계 UI 없이 해당 매장의 예약 화면만 (매장명·가맹점 코드 배지) |
+| 점주용 관리자 링크 | `?store={code}&role=admin` | 관리자 PIN 확인 후 예약/신청·자원·요금 설정 + `🛠 설계 수정` |
+
+- 손님 링크의 예약은 해당 `storeCode` 저장소에 누적되고, 점주가 상태를 바꾸거나 요금을 고치면 손님 화면에 바로 반영된다.
+- 가맹점 코드끼리 데이터·설정·예약은 완전히 분리된다. `?store=` 가 없는 기존 스튜디오(설계→사용자→관리자, localStorage, `#state=` 공유)는 그대로 동작한다.
+- 저장소 추상화: `VITE_STORE_API_BASE` 가 있으면 원격 REST API(`POST/GET/PUT /stores`, `POST /stores/:code/bookings`, `PATCH /stores/:code/bookings/:id`), 없으면 `localStorage` 키 `envstudio.stores.v1` 로 fallback.
+- AWS 백엔드(SAM 템플릿·Lambda·DynamoDB 단일 테이블 `PK=STORE#{code}`·PIN 해시)는 [`aws/README.md`](./aws/README.md) 참고.
+
 ```
 브라우저(React, S3에 정적 호스팅)
      │  fetch  /api/claude
@@ -149,6 +163,11 @@ deploy/
 │   └── dsl_studio.jsx    데모 본체 (callClaude가 /api/claude를 부름)
 ├── lambda/
 │   └── index.mjs         배포용 Lambda 함수(키는 환경변수)
+├── aws/
+│   ├── template.yaml     가맹점 멀티테넌트 SAM 템플릿(HTTP API + Lambda + DynamoDB)
+│   ├── stores.mjs        가맹점 API Lambda 핸들러(PIN 해시 검증 포함)
+│   ├── stores.test.mjs   가맹점 핸들러·DynamoDB 키 설계 단위 테스트
+│   └── README.md         가맹점 백엔드 배포 안내
 ├── .env.example          환경변수 예시
 └── .gitignore            .env·dist 등 제외(키 커밋 방지)
 ```
