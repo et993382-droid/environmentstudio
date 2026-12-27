@@ -318,9 +318,11 @@ test("DynamoDB 저장소: 단일 테이블 키 설계 PK=STORE#{code}, SK=META/B
   assert.equal("pinHash" in store, false);
   assert.equal(await repo.getPinHash("gangnam-stay"), pinHash);
 
-  // 4) addBooking → UpdateItem(bookingSeq 증가) + PutItem(SK=BOOKING#R1001)
+  // 4) addBooking → GetItem(META)+Query(기존 예약 검증) → UpdateItem(bookingSeq 증가) + PutItem(SK=BOOKING#R1001)
   let shownId = null;
   handler = {
+    getItem: () => ({ Item: metaItem }),
+    query: () => ({ Items: [] }),
     updateItem: (cmd) => {
       assert.equal(cmd.input.Key.PK.S, "STORE#gangnam-stay");
       assert.equal(cmd.input.Key.SK.S, "META");
@@ -359,9 +361,10 @@ test("DynamoDB 저장소: 단일 테이블 키 설계 PK=STORE#{code}, SK=META/B
   assert.equal(putBooking.status.S, "사용 중");
   assert.equal(JSON.parse(putBooking.data.S).status, "사용 중");
 
-  // 6) updateStore → UpdateItem(PK=STORE#code, SK=META)
+  // 6) updateStore → UpdateItem(PK=STORE#code, SK=META) + Query(응답용 예약 목록)
   handler = {
     getItem: () => ({ Item: metaItem }),
+    query: () => ({ Items: [] }),
     updateItem: (cmd) => {
       assert.equal(cmd.input.Key.PK.S, "STORE#gangnam-stay");
       assert.equal(cmd.input.Key.SK.S, "META");

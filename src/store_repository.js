@@ -20,7 +20,12 @@
 //   }
 // }
 // 가맹점 코드(storeCode) 별로 레코드가 완전히 분리되어 서로의 데이터가 섞이지 않는다.
+import {
+  patchNeedsPin, normalizeStatus, isCancelledStatus, validateBookingCandidate,
+  buildBlockedSlot, normalizeBlockedSlotList, patchTouchesSchedule,
+} from "../aws/booking_ops.mjs";
 
+export { patchNeedsPin };
 export const STORES_KEY = "envstudio.stores.v1";
 export const STORE_CODE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const STORE_CODE_MIN = 2;
@@ -207,8 +212,10 @@ function publicRecord(rec) {
   return {
     code: rec.code,
     name: rec.name,
+    address: rec.address || "",
     state: cloneJson(rec.state || normalizeState()),
     bookings: Array.isArray(rec.bookings) ? cloneJson(rec.bookings) : [],
+    blockedSlots: Array.isArray(rec.blockedSlots) ? cloneJson(rec.blockedSlots) : [],
     createdAt: rec.createdAt || null,
     updatedAt: rec.updatedAt || null,
   };
@@ -216,15 +223,6 @@ function publicRecord(rec) {
 
 function nextBookingId(list, kind) {
   return (kind === "block" ? "B" : "R") + String(1001 + (Array.isArray(list) ? list.length : 0));
-}
-
-// 손님 취소(status만 "취소"로 변경)는 PIN 없이 허용, 그 외 상태 변경·필드 수정은 PIN 필요
-export function patchNeedsPin(patch) {
-  const p = patch && typeof patch === "object" ? patch : {};
-  const keys = Object.keys(p);
-  if (keys.length === 0) return true; // 빈 패치는 관리자 확인용
-  if (keys.length === 1 && keys[0] === "status" && p.status === "취소") return false;
-  return true;
 }
 
 /* ── localStorage 멀티테넌트 저장소 ───────────────────────── */
@@ -258,7 +256,7 @@ export class LocalStoreRepository {
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   }
 
-  async createStore({ code, name, pin, pinHash, state }) {
+  async createStore({ code, name, pin, pinHash, state, address }) {
     const norm = normalizeStoreCode(code);
     const codeErr = storeCodeError(norm);
     if (codeErr) throw new StoreError(codeErr, "INVALID_CODE", 400);
@@ -272,9 +270,11 @@ export class LocalStoreRepository {
     const record = {
       code: norm,
       name: String(name == null ? "" : name).trim() || norm,
+      address: String(address == null ? "" : address).trim(),
       pinHash: pinHash || (await hashPin(pin)),
       state: normalizeState(state),
       bookings: [],
+      blockedSlots: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -314,6 +314,8 @@ export class LocalStoreRepository {
     if (!ok) throw new StoreError("관리자 PIN이 맞지 않아요.", "UNAUTHORIZED", 401);
     const p = patch && typeof patch === "object" ? patch : {};
     if (p.name != null) record.name = String(p.name).trim() || record.name;
+    if (p.address != null) record.address = String(p.address).trim().slice(0, 200);
+    if (p.blockedSlots !== undefined) record.blockedSlots = normalizeBlockedSlotList(p.blockedSlots);
     if (p.state && typeof p.state === "object") {
       const incoming = p.state;
       const merged = { ...record.state };
@@ -338,8 +340,10 @@ export class LocalStoreRepository {
       ...cloneJson(booking),
       id: nextBookingId(list, booking.kind),
       createdAt,
-      status: booking.status || "확정",
+      status: normalizeStatus(booking.status) || "확정",
     };
+    const check = validateBookingCandidate(list, record.blockedSlots || [], b, { now: createdAt });
+    if (!check.ok) throw new StoreError(check.message, check.code, 409);
     list.push(b);
     record.bookings = list;
     record.updatedAt = createdAt;
@@ -355,17 +359,63 @@ export class LocalStoreRepository {
     const idx = list.findIndex((b) => b.id === id);
     if (idx < 0) throw new StoreError("예약을 찾을 수 없어요.", "NOT_FOUND", 404);
     const p = patch && typeof patch === "object" ? patch : {};
-    if (patchNeedsPin(p)) {
+    const current = list[idx];
+    // 기간 차단(block)의 해제·변경은 손님 취소 규칙을 적용하지 않고 관리자 PIN을 요구한다.
+    const needsPin = patchNeedsPin(p) || (current.kind === "block" && "status" in p);
+    if (needsPin) {
       const ok = await verifyPin(opts.pin, record.pinHash);
       if (!ok) throw new StoreError("관리자 PIN이 필요해요.", "UNAUTHORIZED", 401);
     }
-    const updated = { ...list[idx], ...cloneJson(p) };
+    const clean = cloneJson(p);
+    if ("status" in clean) clean.status = normalizeStatus(clean.status);
+    const updated = { ...current, ...clean };
+    const reviving = isCancelledStatus(current.status) && !isCancelledStatus(updated.status);
+    if (!isCancelledStatus(updated.status) && updated.kind !== "block" && (patchTouchesSchedule(clean) || reviving)) {
+      const check = validateBookingCandidate(list, record.blockedSlots || [], updated, { now: Date.now(), ignoreId: id });
+      if (!check.ok) throw new StoreError(check.message, check.code, 409);
+    }
     list[idx] = updated;
     record.bookings = list;
     record.updatedAt = Date.now();
     db.stores[norm] = record;
     this._write(db);
     return cloneJson(updated);
+  }
+
+  async _updateBlockedSlots(code, pin, mutate) {
+    const { db, norm, record } = this._record(code);
+    if (!record) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+    const ok = await verifyPin(pin, record.pinHash);
+    if (!ok) throw new StoreError("관리자 PIN이 필요해요.", "UNAUTHORIZED", 401);
+    const cur = Array.isArray(record.blockedSlots) ? record.blockedSlots : [];
+    record.blockedSlots = normalizeBlockedSlotList(mutate(cur));
+    record.updatedAt = Date.now();
+    db.stores[norm] = record;
+    this._write(db);
+    return publicRecord(record);
+  }
+
+  // 관리자 휴무·차단 추가 (특정 날짜 / 매주 요일 / 시간대)
+  async addBlockedSlot(code, input, opts = {}) {
+    const { record } = this._record(code);
+    if (!record) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+    const ok = await verifyPin(opts.pin, record.pinHash);
+    if (!ok) throw new StoreError("관리자 PIN이 필요해요.", "UNAUTHORIZED", 401);
+    let slot;
+    try {
+      slot = buildBlockedSlot(input, { now: Date.now(), existing: record.blockedSlots || [] });
+    } catch (e) {
+      throw new StoreError(e?.message || "차단 설정을 만들 수 없어요.", "INVALID_BLOCK", 400);
+    }
+    return this._updateBlockedSlots(code, opts.pin, (cur) => [...cur, slot]);
+  }
+
+  async removeBlockedSlot(code, id, opts = {}) {
+    const { record } = this._record(code);
+    if (!record) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+    const cur = Array.isArray(record.blockedSlots) ? record.blockedSlots : [];
+    if (!cur.some((s) => s && s.id === id)) throw new StoreError("차단 설정을 찾을 수 없어요.", "NOT_FOUND", 404);
+    return this._updateBlockedSlots(code, opts.pin, (list) => list.filter((s) => !s || s.id !== id));
   }
 }
 
@@ -405,8 +455,10 @@ export class RemoteStoreRepository {
     return [];
   }
 
-  async createStore({ code, name, pin, state }) {
-    const d = await this._request("POST", "/stores", { code: normalizeStoreCode(code), name, pin, state });
+  async createStore({ code, name, pin, state, address }) {
+    const body = { code: normalizeStoreCode(code), name, pin, state };
+    if (address != null) body.address = address;
+    const d = await this._request("POST", "/stores", body);
     return d.store;
   }
 
@@ -430,9 +482,34 @@ export class RemoteStoreRepository {
     const p = patch && typeof patch === "object" ? patch : {};
     const body = { pin };
     if (p.name !== undefined) body.name = p.name;
+    if (p.address !== undefined) body.address = p.address;
+    if (p.blockedSlots !== undefined) body.blockedSlots = p.blockedSlots;
     if (p.state !== undefined) body.state = p.state;
     const d = await this._request("PUT", `/stores/${encodeURIComponent(code)}`, body);
     return d.store;
+  }
+
+  // 차단 추가/삭제 — 원격 API 에서는 현재 가맹점을 읽어 목록을 고친 뒤 PUT 으로 저장한다.
+  async addBlockedSlot(code, input, opts = {}) {
+    const store = await this.getStore(code);
+    if (!store) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+    let slot;
+    try {
+      slot = buildBlockedSlot(input, { now: Date.now(), existing: store.blockedSlots || [] });
+    } catch (e) {
+      throw new StoreError(e?.message || "차단 설정을 만들 수 없어요.", "INVALID_BLOCK", 400);
+    }
+    const next = [...(store.blockedSlots || []), slot];
+    return this.updateStore(code, { pin: opts.pin, patch: { blockedSlots: next } });
+  }
+
+  async removeBlockedSlot(code, id, opts = {}) {
+    const store = await this.getStore(code);
+    if (!store) throw new StoreError("가맹점을 찾을 수 없어요.", "NOT_FOUND", 404);
+    const cur = store.blockedSlots || [];
+    if (!cur.some((s) => s && s.id === id)) throw new StoreError("차단 설정을 찾을 수 없어요.", "NOT_FOUND", 404);
+    const next = cur.filter((s) => !s || s.id !== id);
+    return this.updateStore(code, { pin: opts.pin, patch: { blockedSlots: next } });
   }
 
   async addBooking(code, booking) {

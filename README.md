@@ -17,6 +17,12 @@
 - 저장소 추상화: `VITE_STORE_API_BASE` 가 있으면 원격 REST API(`POST/GET/PUT /stores`, `POST /stores/:code/bookings`, `PATCH /stores/:code/bookings/:id`), 없으면 `localStorage` 키 `envstudio.stores.v1` 로 fallback.
 - AWS 백엔드(SAM 템플릿·Lambda·DynamoDB 단일 테이블 `PK=STORE#{code}`·PIN 해시)는 [`aws/README.md`](./aws/README.md) 참고.
 
+### 🆕 QR 코드 · 예약 운영 · 말로 규칙 수정
+
+- **가게 전용 QR 코드**: 점주 관리자 화면의 `QR 코드` 탭(및 가맹점 개설 패널)에서 `?store={code}` 손님 링크의 QR을 즉시 렌더링한다(브라우저 로컬 생성 `qrcode-generator` — 외부 API 없음). 링크 복사·**PNG 다운로드**·가게명·QR·안내 문구·주소가 들어간 **인쇄용 카드 미리보기/인쇄**를 제공한다.
+- **예약 취소·변경·휴무 차단**: 손님(`내 예약`, 예약 번호/연락처 검색)과 관리자 모두 예약을 취소(`취소`)하거나 날짜·시간·인원·옵션을 변경할 수 있다. 관리자는 `휴무·차단` 탭에서 특정 날짜·매주 요일·시간대를 막고 해제할 수 있다(`blockedSlots`). 차단된 날짜/시간이나 중복·정원 초과 예약은 저장소(Local·Lambda 공통 `aws/booking_ops.mjs`)가 한국어 메시지로 거절한다.
+- **말로 규칙 수정**: 관리자 화면의 `말로 규칙 수정하기`에 예시 칩이나 문장(예: `주말 할증 20%로`, `주말 할증 빼줘`, `기본 요금 15만원`, `VIP 할인 15%`, `매주 화요일 휴무`, `2026-12-25 막아줘`)을 입력하면 **변경 전 → 변경 후 Diff 미리보기**를 먼저 보여 주고, `[적용]`을 눌러야 YAML·요금 설정·차단 목록과 저장소에 반영된다(결정적 로컬 파서 `src/rule_nlp.js`, 외부 API 키 없이 동작).
+
 ```
 브라우저(React, S3에 정적 호스팅)
      │  fetch  /api/claude
